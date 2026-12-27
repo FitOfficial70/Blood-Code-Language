@@ -1,0 +1,468 @@
+/// Tests for uniform SIMD shift lowering (scalar mask/range-check before splat in the shift's own
+/// block).
+namespace compiler
+
+/// Builds `(a: simd<T, W>, sh: T, mut out: simd<T, W>) -> ()` computing `a <op> splat(sh)`.
+/// When `layout` is `.CrossBlock`, the `LaneSplat` lives in `bb_0` and the `LaneBinary` in
+/// `bb_1` so same-block scalarization must fall back to the vector path.
+@derive(Copy, Eq)
+priv enum ShiftSplatLayout { SameBlock, CrossBlock, SelfShift }
+
+priv fn uniform_shift_wire(
+    lane: BirScalar,
+    width: u32,
+    op: BirBinOp,
+    layout: ShiftSplatLayout,
+    target: str,
+    sym_id: u64,
+) -> BirWire {
+    let m = empty_module()
+    m.types = [.Unit, .Simd { lane, width }, ty_scalar(lane)]
+    m.refs = [tcallee(sym_id)]
+    let params: Vec<BirParam> = [
+        BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
+        BirParam { name: "sh", slot: 1, ty: 2, convention: .Read },
+        BirParam { name: "out", slot: 2, ty: 1, convention: .Inout },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "a", ty: 1, kind: .ParamBorrow },
+        BirSlot { id: 1, name: "sh", ty: 2, kind: .ParamValue },
+        BirSlot { id: 2, name: "out", ty: 1, kind: .ParamBorrow },
+    ]
+    let lhs_reg: u32 = if layout is .SelfShift { 2 } else { 0 }
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(.LaneSplat { dst: 2, ty: 1, src: 1 }),
+        ir_probe_inst(.LaneBinary { dst: 3, ty: 1, op, lhs: lhs_reg, rhs: 2 }),
+        ir_probe_inst(.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 3 }),
+        ir_probe_const(4, .Unit),
+    ]
+    let f = ir_probe_fn(0, params, slots, 0, [1, 2, 1, 1, 0], insts, 4)
+    if layout is .CrossBlock {
+        let all = f.blocks[0].insts.clone()
+        let term = f.blocks[0].term.clone()
+        let b0: Vec<BirInst> = [all[i].clone() for i in 0..3]
+        let b1: Vec<BirInst> = [all[i].clone() for i in 3..all.len()]
+        f.blocks = [
+            BirBlock {
+                id: 0, label: "entry", insts: b0, term: .Jump { target: 1 }, loop_origin: .None,
+            },
+            BirBlock { id: 1, label: "shift", insts: b1, term, loop_origin: .None },
+        ]
+        wm_count_fn(mut f)
+    }
+    init_param_block_entries(mut f)
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    BirWire {
+        target: target.clone(),
+        entry_abi: .Program,
+        arena_capacity_bytes: 0,
+        unchecked_bounds: false,
+        module: m,
+        library: .None,
+    }
+}
+
+priv fn uniform_shift_ir(
+    lane: BirScalar,
+    width: u32,
+    op: BirBinOp,
+    layout: ShiftSplatLayout,
+    target: str,
+    isa: SimdIsa,
+    sym_id: u64,
+) -> str fails { Malformed, BodyGap } {
+    let u = ir_probe_unit(uniform_shift_wire(lane, width, op, layout, target, sym_id), [])?
+    u.simd_isa = isa
+    emit_fn_unit(u)?
+}
+
+priv fn uniform_shift_dbg_ir(triple: str, sym_id: u64) -> str fails { Malformed, BodyGap } {
+    let w = uniform_shift_wire(.U32, 8, .ShrChecked, .SameBlock, triple, sym_id)
+    w.module.functions[0].function.blocks[0].insts[3].origin = .Some(0)
+    let u = ir_probe_unit(w, [])?
+    u.locate = .Profile
+    u.source = .Some(UnitSource {
+        file: "shift.blood", name: "shift_dbg", line: 10,
+        expr_locs: [SourceLineCol { line: 11, col: 5 }],
+    })
+    emit_fn_unit(u)?
+}
+
+priv fn uniform_shift_wrapped(
+    lane: BirScalar,
+    width: u32,
+    op: BirBinOp,
+    triple: str,
+    attrs: TargetCpuAttrs,
+    sym_id: u64,
+    cname: str,
+) -> str fails { Malformed, BodyGap } {
+    let u = ir_probe_unit(uniform_shift_wire(lane, width, op, .SameBlock, triple, sym_id), [])?
+    u.target_attrs = attrs.clone()
+    let raw = emit_fn_unit(u)?
+    let ir = std.text.replace(raw, " = external hidden constant i8", " = internal constant i8 0")
+    let sym = "@${sym_ident(fn_symbol(tsym(sym_id)))}"
+    let ty = llvm_scalar(lane)
+    ir.push("\ndefine void @$cname(ptr %a, $ty %sh, ptr %out) nounwind {\n")
+    ir.push("entry:\n  call fastcc void $sym(ptr %a, $ty %sh, ptr %out)\n  ret void\n}\n")
+    ir
+}
+
+priv fn uniform_shift_c_driver() -> str {
+    r#"#include <stdint.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern void c_u32_shl_chk(const void *, uint32_t, void *);
+extern void c_u32_shr_chk(const void *, uint32_t, void *);
+extern void c_u32_shl_wrap(const void *, uint32_t, void *);
+extern void c_u32_shr_wrap(const void *, uint32_t, void *);
+extern void c_i32_shr_chk(const void *, int32_t, void *);
+extern void c_i32_shr_wrap(const void *, int32_t, void *);
+extern void c_u64_shr_chk(const void *, uint64_t, void *);
+extern void c_i64_shr_wrap(const void *, int64_t, void *);
+extern void c_u16_shr_chk(const void *, uint16_t, void *);
+extern void c_u8_shr_chk(const void *, uint8_t, void *);
+#if defined(__x86_64__)
+extern void hw_u32_shr_chk(const void *, uint32_t, void *);
+extern void hw_i32_shr_chk(const void *, int32_t, void *);
+extern void hw_u64_shr_chk(const void *, uint64_t, void *);
+extern void hw_u16_shr_chk(const void *, uint16_t, void *);
+#endif
+
+void __blood_trap_shift_out_of_bounds(const void *site) { (void)site; _exit(75); }
+
+static int run_child(int want, void (*fn)(uint64_t, uint64_t), uint64_t a, uint64_t b) {
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) { fn(a, b); _exit(0); }
+    int st = 0;
+    return waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == want;
+}
+
+static void call_u32_shr(uint64_t sh, uint64_t hw) {
+    _Alignas(32) uint32_t in[8] = {1,2,3,4,5,6,7,8}, out[8];
+#if defined(__x86_64__)
+    if (hw) { hw_u32_shr_chk(in, (uint32_t)sh, out); return; }
+#else
+    (void)hw;
+#endif
+    c_u32_shr_chk(in, (uint32_t)sh, out);
+}
+static void call_u32_shl(uint64_t sh, uint64_t unused) {
+    (void)unused; _Alignas(32) uint32_t in[8] = {1}, out[8];
+    c_u32_shl_chk(in, (uint32_t)sh, out);
+}
+static void call_i32_shr(uint64_t sh, uint64_t unused) {
+    (void)unused; _Alignas(32) int32_t in[8] = {-1}, out[8];
+    c_i32_shr_chk(in, (int32_t)(uint32_t)sh, out);
+}
+static void call_u64_shr(uint64_t sh, uint64_t unused) {
+    (void)unused; _Alignas(32) uint64_t in[4] = {1}, out[4];
+    c_u64_shr_chk(in, sh, out);
+}
+static void call_u16_shr(uint64_t sh, uint64_t unused) {
+    (void)unused; _Alignas(32) uint16_t in[16] = {1}, out[16];
+    c_u16_shr_chk(in, (uint16_t)sh, out);
+}
+static void call_u8_shr(uint64_t sh, uint64_t unused) {
+    (void)unused; _Alignas(32) uint8_t in[32] = {1}, out[32];
+    c_u8_shr_chk(in, (uint8_t)sh, out);
+}
+
+int main(void) {
+    _Alignas(32) uint32_t u32_in[8] = {
+        0x80000001u, 0xffffffffu, 0u, 1u, 0x12345678u, 0x7fffffffu, 0xdeadbeefu, 0x0000ffffu
+    };
+    _Alignas(32) uint32_t u32_out[8];
+    uint32_t shs[] = {0u, 1u, 31u, 32u, 33u, UINT32_MAX};
+    for (int k = 0; k < 6; k++) {
+        uint32_t sh = shs[k], m = sh & 31u;
+        c_u32_shr_wrap(u32_in, sh, u32_out);
+        for (int i = 0; i < 8; i++) if (u32_out[i] != (u32_in[i] >> m)) return 1;
+        c_u32_shl_wrap(u32_in, sh, u32_out);
+        for (int i = 0; i < 8; i++) if (u32_out[i] != (u32_in[i] << m)) return 2;
+        if (sh < 32u) {
+            c_u32_shr_chk(u32_in, sh, u32_out);
+            for (int i = 0; i < 8; i++) if (u32_out[i] != (u32_in[i] >> sh)) return 3;
+            c_u32_shl_chk(u32_in, sh, u32_out);
+            for (int i = 0; i < 8; i++) if (u32_out[i] != (u32_in[i] << sh)) return 4;
+        } else {
+            if (!run_child(75, call_u32_shr, sh, 0)) return 5;
+            if (!run_child(75, call_u32_shl, sh, 0)) return 6;
+        }
+    }
+
+    _Alignas(32) int32_t i32_in[8] = {INT32_MIN, -1, -128, -2, 0, 1, 128, INT32_MAX};
+    _Alignas(32) int32_t i32_out[8];
+    int32_t ishs[] = {0, 1, 31, 32, -1, -32, INT32_MIN};
+    for (int k = 0; k < 7; k++) {
+        int32_t sh = ishs[k];
+        uint32_t m = ((uint32_t)sh) & 31u;
+        c_i32_shr_wrap(i32_in, sh, i32_out);
+        for (int i = 0; i < 8; i++) if (i32_out[i] != (i32_in[i] >> m)) return 7;
+        if ((uint32_t)sh < 32u) {
+            c_i32_shr_chk(i32_in, sh, i32_out);
+            for (int i = 0; i < 8; i++) if (i32_out[i] != (i32_in[i] >> m)) return 8;
+        } else {
+            if (!run_child(75, call_i32_shr, (uint32_t)sh, 0)) return 9;
+        }
+    }
+
+    _Alignas(32) uint64_t u64_in[4] = {UINT64_MAX, 1ULL << 63, 0x123456789abcdef0ULL, 0ULL}, u64_out[4];
+    c_u64_shr_chk(u64_in, 63ULL, u64_out);
+    if (u64_out[0] != 1ULL || u64_out[1] != 1ULL || u64_out[2] != 0ULL || u64_out[3] != 0ULL) return 10;
+    if (!run_child(75, call_u64_shr, 64ULL, 0)) return 11;
+    if (!run_child(75, call_u64_shr, UINT64_MAX, 0)) return 12;
+
+    _Alignas(32) int64_t i64_in[4] = {INT64_MIN, -1, 0, INT64_MAX}, i64_out[4];
+    c_i64_shr_wrap(i64_in, -1, i64_out);
+    if (i64_out[0] != -1 || i64_out[1] != -1 || i64_out[2] != 0 || i64_out[3] != 0) return 13;
+
+    _Alignas(32) uint16_t u16_in[16], u16_out[16];
+    for (int i = 0; i < 16; i++) u16_in[i] = (uint16_t)(0x8000u + (unsigned)i);
+    c_u16_shr_chk(u16_in, 15, u16_out);
+    for (int i = 0; i < 16; i++) if (u16_out[i] != 1) return 14;
+    if (!run_child(75, call_u16_shr, 16, 0)) return 15;
+
+    _Alignas(32) uint8_t u8_in[32], u8_out[32];
+    for (int i = 0; i < 32; i++) u8_in[i] = (uint8_t)(0x80u + (unsigned)i);
+    c_u8_shr_chk(u8_in, 7, u8_out);
+    for (int i = 0; i < 32; i++) if (u8_out[i] != 1) return 16;
+    if (!run_child(75, call_u8_shr, 8, 0)) return 17;
+
+#if defined(__x86_64__)
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2")) {
+        hw_u32_shr_chk(u32_in, 31u, u32_out);
+        for (int i = 0; i < 8; i++) if (u32_out[i] != (u32_in[i] >> 31)) return 18;
+        if (!run_child(75, call_u32_shr, 32u, 1)) return 19;
+        hw_i32_shr_chk(i32_in, 31, i32_out);
+        for (int i = 0; i < 8; i++) if (i32_out[i] != (i32_in[i] >> 31)) return 20;
+        hw_u64_shr_chk(u64_in, 63ULL, u64_out);
+        if (u64_out[0] != 1ULL || u64_out[1] != 1ULL) return 21;
+        hw_u16_shr_chk(u16_in, 15, u16_out);
+        if (u16_out[0] != 1 || u16_out[15] != 1) return 22;
+    }
+#endif
+
+    return 0;
+}
+"#
+}
+
+test "uniform SIMD shifts mask or check the scalar count before splatting in the shift block" {
+    let shapes: Vec<(BirScalar, u32, str, u64)> = [
+        (.U8, 32, "i8", 8),
+        (.I8, 16, "i8", 8),
+        (.U16, 8, "i16", 16),
+        (.U16, 16, "i16", 16),
+        (.I16, 8, "i16", 16),
+        (.U32, 1, "i32", 32),
+        (.U32, 3, "i32", 32),
+        (.U32, 4, "i32", 32),
+        (.U32, 8, "i32", 32),
+        (.I32, 8, "i32", 32),
+        (.U64, 2, "i64", 64),
+        (.U64, 4, "i64", 64),
+        (.I64, 4, "i64", 64),
+    ]
+    let triple = "x86_64-unknown-linux-gnu"
+    let sid: u64 = 0x9600
+    for (lane, w, t, bw) in shapes {
+        let r_mn = if is_signed_int(lane) { "ashr" } else { "lshr" }
+        for (op, mn) in [(BirBinOp.ShlChecked, "shl"), (.ShrChecked, r_mn.clone())] {
+            let ir = uniform_shift_ir(lane, w, op, .SameBlock, triple, .X86Avx2, sid)?
+            sid += 1
+            let cmp_at = ir.find("= icmp uge $t ")?
+            let cmp_nl = ir.find_from("\n", cmp_at)?
+            assert ir[cmp_at..cmp_nl].ends_with(", $bw")
+            assert !ir.contains("call i1 @llvm.vector.reduce.or.")
+            let ok_at = ir.find("\nlnb_shok_")?
+            let splat_at = ir.find("%lnb_shi_")?
+            let shift_at = ir.find("= $mn <$w x $t> ")?
+            assert ok_at < splat_at && splat_at < shift_at
+        }
+        for (op, mn) in [(BirBinOp.ShlWrap, "shl"), (.ShrWrap, r_mn.clone())] {
+            let ir = uniform_shift_ir(lane, w, op, .SameBlock, triple, .X86Avx2, sid)?
+            sid += 1
+            let and_at = ir.find("= and $t ")?
+            let and_nl = ir.find_from("\n", and_at)?
+            assert ir[and_at..and_nl].ends_with(", ${bw - 1}")
+            assert !ir.contains("= and <$w x $t> ")
+            assert ir.contains("= $mn <$w x $t> ")
+        }
+        for (op, mn) in [(BirBinOp.ShlInRange, "shl"), (.ShrInRange, r_mn)] {
+            let ir_in = uniform_shift_ir(lane, w, op, .SameBlock, triple, .X86Avx2, sid)?
+            sid += 1
+            assert !ir_in.contains("icmp uge")
+            assert !ir_in.contains("%lnb_shm_")
+            assert !ir_in.contains("%lnb_shi_")
+            assert ir_in.contains("= $mn <$w x $t> ")
+        }
+    }
+
+    // Self-shift (lhs == rhs == splat(sh)) loads the splatted cell and checks the scalar count.
+    let ir_self = uniform_shift_ir(.U32, 8, .ShrChecked, .SelfShift, triple, .X86Avx2, sid)?
+    sid += 1
+    assert ir_self.contains("= icmp uge i32 ")
+    assert ir_self.contains("load <8 x i32>, ptr %areg_2,")
+    assert !ir_self.contains("call i1 @llvm.vector.reduce.or.")
+
+    // Debug locations attach cleanly to every emitted instruction line (never to labels).
+    let dbg_ir = uniform_shift_dbg_ir(triple, sid)?
+    sid += 1
+    let dc_at = dbg_ir.find("= icmp uge i32 ")?
+    let dc_nl = dbg_ir.find_from("\n", dc_at)?
+    assert dbg_ir[dc_at..dc_nl].contains(", !dbg !")
+    let ds_at = dbg_ir.find("%lnb_shv_")?
+    let ds_nl = dbg_ir.find_from("\n", ds_at)?
+    assert dbg_ir[ds_at..ds_nl].contains(", !dbg !")
+    assert !dbg_ir.contains(":, !dbg")
+
+    // Cross-block splat and non-splat vector shift counts keep the vector path.
+    let ir_xb = uniform_shift_ir(.U32, 8, .ShrChecked, .CrossBlock, triple, .X86Avx2, sid)?
+    sid += 1
+    assert ir_xb.contains("= icmp uge <8 x i32> ")
+    assert ir_xb.contains("call i1 @llvm.vector.reduce.or.v8i1(")
+
+    let ir_xb_w = uniform_shift_ir(.U32, 8, .ShrWrap, .CrossBlock, triple, .X86Avx2, sid)?
+    sid += 1
+    assert ir_xb_w.contains("= and <8 x i32> ")
+
+    let ir_vec = checked_lane_ir(.U32, 8, .ShrChecked, triple, .X86Avx2, sid)?
+    assert ir_vec.contains("= icmp uge <8 x i32> ")
+    assert ir_vec.contains("call i1 @llvm.vector.reduce.or.v8i1(")
+
+}
+
+test "clang compiles uniform SIMD shifts cleanly on x86-64-v3, aarch64, and wasm32" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let x86_cases: Vec<(str, BirScalar, u32, BirBinOp, str, str)> = [
+            ("u32_shr", .U32, 8, .ShrChecked, "\tvpsrld\t", "vpsrlvd"),
+            ("u32_shl", .U32, 8, .ShlChecked, "\tvpslld\t", "vpsllvd"),
+            ("i32_shr", .I32, 8, .ShrChecked, "\tvpsrad\t", "vpsravd"),
+            ("u64_shr", .U64, 4, .ShrChecked, "\tvpsrlq\t", "vpsrlvq"),
+            ("u16_shr", .U16, 16, .ShrChecked, "\tvpsrlw\t", "vpmaxuw"),
+            ("u32_wrap", .U32, 8, .ShrWrap, "\tvpsrld\t", "vpsrlvd"),
+            ("u32x1_chk", .U32, 1, .ShrChecked, "\tshr", "vtestp"),
+            ("u32x3_chk", .U32, 3, .ShrChecked, "\tvpsrld\t", "vtestp"),
+        ]
+        let sid: u64 = 0x9680
+        for (tag, lane, w, op, want, forbid) in x86_cases {
+            let ir = uniform_shift_ir(
+                lane, w, op, .SameBlock, "x86_64-unknown-linux-gnu", .X86Avx2, sid,
+            )?
+            sid += 1
+            let asm = simd_compile_asm(
+                cc, "ush_x86_$tag", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64-v3"], ir,
+            )?
+            assert asm.contains(want)
+            assert !asm.contains(forbid)
+            assert !asm.contains("vpmaxu")
+            assert !asm.contains("vtestp")
+        }
+
+        let cross: Vec<(str, str, SimdIsa, Vec<str>, str)> = [
+            ("arm", "aarch64-unknown-linux-gnu", .Neon, ["-O3"], "cmhi"),
+            ("wasm", "wasm32-unknown-unknown", .WasmSimd128, ["-O3", "-msimd128"], "v128.any_true"),
+        ]
+        for (ctag, triple, isa, flags, forbid) in cross {
+            for (tag, lane, w, op) in [
+                ("u16", BirScalar.U16, 16u32, BirBinOp.ShrChecked),
+                ("u32", .U32, 8u32, .ShrChecked),
+                ("i32", .I32, 8u32, .ShrChecked),
+                ("u64", .U64, 4u32, .ShrChecked),
+                ("u32w", .U32, 8u32, .ShlWrap),
+            ] {
+                let ir = uniform_shift_ir(lane, w, op, .SameBlock, triple, isa, sid)?
+                sid += 1
+                let asm = simd_compile_asm(cc, "ush_${ctag}_$tag", triple, flags, ir)?
+                assert !asm.contains(forbid)
+            }
+        }
+        // Verify debug-annotated uniform shift IR parses and compiles cleanly.
+        let dbg_ir = uniform_shift_dbg_ir("x86_64-unknown-linux-gnu", sid)?
+        let _ = simd_compile_asm(
+            cc, "ush_x86_dbg", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64-v3"], dbg_ir,
+        )?
+    }
+}
+
+test "uniform SIMD shifts match exact boundary and trap semantics on host" {
+    provide { std.os.Libc } {
+        let x86_host = std.os.linux() && (std.os.host_cpu() is .X86_64)
+        let arm_mac = std.os.macos() && (std.os.host_cpu() is .Aarch64)
+        let arm_linux = std.os.linux() && (std.os.host_cpu() is .Aarch64)
+        if !x86_host && !arm_mac && !arm_linux { return }
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let triple = if x86_host {
+            "x86_64-unknown-linux-gnu"
+        } else if arm_mac {
+            "arm64-apple-macosx15.0"
+        } else {
+            "aarch64-unknown-linux-gnu"
+        }
+        let dir = std.os.temp_dir("/tmp", "blood-lane-arith-run")?
+        defer {
+            let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno => false }
+        }
+        let base_attrs = if x86_host { TargetCpuAttrs { cpu: "x86-64" } } else { TargetCpuAttrs {} }
+        let specs: Vec<(str, BirScalar, u32, BirBinOp, TargetCpuAttrs)> = [
+            ("c_u32_shl_chk", .U32, 8, .ShlChecked, base_attrs.clone()),
+            ("c_u32_shr_chk", .U32, 8, .ShrChecked, base_attrs.clone()),
+            ("c_u32_shl_wrap", .U32, 8, .ShlWrap, base_attrs.clone()),
+            ("c_u32_shr_wrap", .U32, 8, .ShrWrap, base_attrs.clone()),
+            ("c_i32_shr_chk", .I32, 8, .ShrChecked, base_attrs.clone()),
+            ("c_i32_shr_wrap", .I32, 8, .ShrWrap, base_attrs.clone()),
+            ("c_u64_shr_chk", .U64, 4, .ShrChecked, base_attrs.clone()),
+            ("c_i64_shr_wrap", .I64, 4, .ShrWrap, base_attrs.clone()),
+            ("c_u16_shr_chk", .U16, 16, .ShrChecked, base_attrs.clone()),
+            ("c_u8_shr_chk", .U8, 32, .ShrChecked, base_attrs),
+        ]
+        if x86_host {
+            let v3 = TargetCpuAttrs { cpu: "x86-64-v3" }
+            specs.push(("hw_u32_shr_chk", .U32, 8, .ShrChecked, v3.clone()))
+            specs.push(("hw_i32_shr_chk", .I32, 8, .ShrChecked, v3.clone()))
+            specs.push(("hw_u64_shr_chk", .U64, 4, .ShrChecked, v3.clone()))
+            specs.push(("hw_u16_shr_chk", .U16, 16, .ShrChecked, v3))
+        }
+        let files: Vec<str> = []
+        let sid: u64 = 0x9700
+        for (cname, lane, w, op, attrs) in specs {
+            let ir = uniform_shift_wrapped(lane, w, op, triple, attrs, sid, cname)?
+            sid += 1
+            let p = "$dir/$cname.ll"
+            shard_test_write(p, ir)?
+            files.push(p)
+        }
+        shard_test_write("$dir/main.c", uniform_shift_c_driver())?
+        let exe = "$dir/run"
+        let cmd = std.sys.command(cc)
+        for a in ["-O3", "-Wno-override-module"] { std.sys.arg(mut cmd, a) }
+        if x86_host { std.sys.arg(mut cmd, "-march=x86-64") }
+        for f in files { std.sys.arg(mut cmd, f) }
+        std.sys.arg(mut cmd, "$dir/main.c")
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, exe)
+        let build = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+        if !(build.status is .Code { code: 0 }) {
+            std.os.print("clang build failed:\n${build.stderr}\n")?
+            fail std.sys.Nonzero { output: build }
+        }
+        let run = provide { std.sys.SystemProcess } {
+            std.sys.Process.run_status(std.sys.command(exe))?
+        }
+        if !(run.status is .Code { code: 0 }) {
+            if run.status is .Code { code } {
+                std.os.print("lane_arith driver failed: exit $code\n")?
+            }
+        }
+        assert run.status is .Code { code: 0 }
+    }
+}
