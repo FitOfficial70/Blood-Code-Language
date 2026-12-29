@@ -28,7 +28,15 @@ priv fn check_authority(ctx: CheckBodyCtx, cur: StateCursor, place: blood.cfg.Pl
     if !write && !take { return }
     if ctx.domains.tree.paths[ix].root is blood.cfg.Root.Local { local } && ctx.domains.local_root_cap[blood.Ordinal.index(local)] == RootCap.ReadOnly {
         if take {
-            out.diags.push(CheckDiag { code: blood.Code.MovedReadParam, site: ctx.g.op_site(id), why: Why.ReadParam { param: blood.Ordinal.index(local).to_u32(), local: Option.None } })
+            let before = out.diags.len()
+            let param = blood.Ordinal.index(local).to_u32()
+            out.diags.push(CheckDiag {
+                code: blood.Code.MovedReadParam,
+                site: ctx.g.op_site(id),
+                why: Why.ReadParam { param, local: Option.None },
+            })
+            check_record_refused_read(ctx.g, id, before, mut out)
+            check_mark_ro_root(ctx.g, ctx.domains, id, path, mut out)
         } else {
             check_note_ro_write(ctx.g, mut out, id, path, ctx.domains)
         }
@@ -160,24 +168,21 @@ priv fn check_in_place_authority(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeRes
                     .Take => {
                         let before = out.diags.len()
                         check_emit_borrowed_take(g, d, flow, cur, id, path, check_path_local(d, path), li, .Move, mut out)
-                        if out.diags.len() > before && before < std.u32.MAX.to_u64()
-                            && out.diags[before].code is .ViewEscapes
-                            && oi < g.ops.rows.len() && g.ops.rows[oi] is .Read {
-                            if out.refused_reads.len() < g.ops.rows.len() {
-                                out.refused_reads = Vec.filled(g.ops.rows.len(), std.u32.MAX)
-                            }
-                            out.refused_reads[oi] = before.to_u32()
+                        if out.diags.len() > before
+                            && out.diags[before].code is .ViewEscapes | .MovedReadParam
+                        {
+                            check_record_refused_read(g, id, before, mut out)
                         }
                     }
                     .Write => {
                         let site = g.op_site(id)
                         let who = check_path_local(d, path)
+                        check_mark_ro_root(g, d, id, path, mut out)
                         let dup = out.diags.any({ dg => dg.code is .CannotMutateImmutableBorrow && dg.site == site && match (dg.why, who) {
                             (.Local(dl), .Some(wl)) => dl == wl
                             (.Plain, .None) => true
                             _ => false
                         } })
-                        check_mark_ro_root(g, d, id, path, mut out)
                         if !dup { check_note(g, mut out, id, .CannotMutateImmutableBorrow, .Some(path), d) }
                     }
                 }
@@ -211,23 +216,85 @@ priv fn check_handle_write_local(g: blood.cfg.Cfg, d: BodyDomains, path: OwnPath
         .Arena => .None
     }
 }
-priv fn check_stamp_ro(mut stamps: Vec<u32>, len: u64, ix: u64, stamp: u32) {
-    if ix >= len { return }
-    if stamps.len() < len { stamps = Vec.filled(len, std.u32.MAX) }
-    stamps[ix] = stamp
+priv fn check_record_refused_read(
+    g: blood.cfg.Cfg, id: blood.cfg.OpId, diag_idx: u64, mut out: CheckResult,
+) {
+    let oi = blood.Ordinal.index(id)
+    if diag_idx >= std.u32.MAX.to_u64() || oi >= g.ops.rows.len() { return }
+    if !(g.ops.rows[oi] is .Read) { return }
+    if out.refused_reads.len() < g.ops.rows.len() {
+        out.refused_reads = Vec.filled(g.ops.rows.len(), std.u32.MAX)
+    }
+    out.refused_reads[oi] = diag_idx.to_u32()
 }
-/// Records that op `id` refused a write on `path`'s raw root for a non-generic reason, so a later
-/// `ReadOnlyGeneric` refusal on that root (or a temp reading that local) within the same op keeps
-/// the plain refusal instead of suggesting `std.Storable`.
+/// Whether `path` is rooted at a temp whose unique defining `Op.Read` was already refused with
+/// `MovedReadParam` (so a follow-on callback write check must not suggest `std.Storable`).
+priv fn check_temp_moved_read_param(
+    g: blood.cfg.Cfg, d: BodyDomains, path: OwnPathId, mut out: CheckResult,
+) -> bool {
+    if out.refused_reads.len() == 0 { return false }
+    let px = blood.Ordinal.index(path)
+    if px >= d.tree.paths.len() { return false }
+    let .Temp(temp) = d.tree.paths[px].root else { return false }
+    let .Some(di) = check_refused_read_diag(g, temp, mut out) else { return false }
+    out.diags[di].code is .MovedReadParam
+}
+/// Combines two `ReadOnlyGeneric` parameter indices, preferring one that lacks `std.Storable`
+/// evidence so an already-bounded sibling cannot hide the parameter needing the bound.
+priv fn check_prefer_generic(
+    g: blood.cfg.Cfg, env: blood.Sigs, cur: Option<u32>, cand: u32,
+) -> Option<u32> {
+    let .Some(prev) = cur else { return .Some(cand) }
+    if type_param_storable(g.types, env, g.evidence, prev)
+        && !type_param_storable(g.types, env, g.evidence, cand)
+    {
+        .Some(cand)
+    } else {
+        cur
+    }
+}
+priv fn check_stamp_ro(mut stamps: Vec<u32>, len: u64, ix: u64, stamp: u32) -> bool {
+    if ix >= len { return false }
+    if stamps.len() < len { stamps = Vec.filled(len, std.u32.MAX) }
+    if stamps[ix] == stamp { return false }
+    stamps[ix] = stamp
+    true
+}
+/// Records that op `id` refused a write on `path`'s raw root for a non-generic reason and
+/// downgrades any earlier `ReadOnlyGeneric` refusal on that root (or a temp reading that local)
+/// within the same op to a plain refusal, independent of field/path check order.
 priv fn check_mark_ro_root(g: blood.cfg.Cfg, d: BodyDomains, id: blood.cfg.OpId, path: OwnPathId, mut out: CheckResult) {
     let oi = blood.Ordinal.index(id)
     let px = blood.Ordinal.index(path)
     if oi >= std.u32.MAX.to_u64() || px >= d.tree.paths.len() { return }
     let stamp = oi.to_u32()
-    match d.tree.paths[px].root {
-        .Local { local } => check_stamp_ro(mut out.ro_local_op, g.locals.rows.len(), blood.Ordinal.index(local), stamp)
-        .Temp { temp } => check_stamp_ro(mut out.ro_temp_op, g.temps.rows.len(), blood.Ordinal.index(temp), stamp)
-        .Arena => ()
+    let root = d.tree.paths[px].root
+    let fresh = match root {
+        .Local { local } => check_stamp_ro(
+            mut out.ro_local_op, g.locals.rows.len(), blood.Ordinal.index(local), stamp,
+        )
+        .Temp { temp } => check_stamp_ro(
+            mut out.ro_temp_op, g.temps.rows.len(), blood.Ordinal.index(temp), stamp,
+        )
+        .Arena => false
+    }
+    if !fresh || out.ro_gen_op != stamp { return }
+    for gi in 0..out.ro_gen_diags.len() {
+        let (raw_di, gen_root) = out.ro_gen_diags[gi]
+        let di = raw_di.to_u64()
+        if di >= out.diags.len() { continue }
+        let .ReadOnlyGeneric { local: gen_local, .. } = out.diags[di].why else { continue }
+        let hit = match root {
+            .Local { local } => gen_local == .Some(blood.Ordinal.index(local).to_u32())
+            .Temp { temp } => gen_root is .Temp { temp: gt } && gt == temp
+            .Arena => false
+        }
+        if hit {
+            out.diags[di].why = match gen_root {
+                .Local { local } => .Local { local: blood.Ordinal.index(local).to_u32() }
+                _ => .Plain
+            }
+        }
     }
 }
 priv fn check_has_ro_root(d: BodyDomains, id: blood.cfg.OpId, path: OwnPathId, local: Option<u32>, out: CheckResult) -> bool {
@@ -264,11 +331,45 @@ priv fn check_note_handle_write(
         .ReadOnly => check_note_ro_write(g, mut out, id, path, d)
         .ReadOnlyGeneric { param } => {
             let local = check_handle_write_local(g, d, path, mut out)
-            if check_has_ro_root(d, id, path, local, out) {
+            if check_has_ro_root(d, id, path, local, out)
+                || check_temp_moved_read_param(g, d, path, mut out)
+            {
                 check_note(g, mut out, id, .CannotMutateImmutableBorrow, .Some(path), d)
-            } else {
-                out.diags.push(CheckDiag { code: .CannotMutateImmutableBorrow, site: g.op_site(id), why: .ReadOnlyGeneric { local, param } })
+                return
             }
+            let chosen = param
+            let oi = blood.Ordinal.index(id)
+            let px = blood.Ordinal.index(path)
+            if oi < std.u32.MAX.to_u64() && px < d.tree.paths.len() {
+                let stamp = oi.to_u32()
+                let root = d.tree.paths[px].root
+                if out.ro_gen_op != stamp {
+                    out.ro_gen_op = stamp
+                    out.ro_gen_diags.clear()
+                }
+                let bounded = type_param_storable(g.types, env, g.evidence, param)
+                for gi in 0..out.ro_gen_diags.len() {
+                    let (raw_di, gen_root) = out.ro_gen_diags[gi]
+                    let di = raw_di.to_u64()
+                    if gen_root != root || di >= out.diags.len() { continue }
+                    let .ReadOnlyGeneric { local: pl, param: prev } = out.diags[di].why
+                        else { continue }
+                    let prev_bounded = type_param_storable(g.types, env, g.evidence, prev)
+                    if !bounded && prev_bounded {
+                        out.diags[di].why = .ReadOnlyGeneric { local: pl, param }
+                    } else if bounded && !prev_bounded && chosen == param {
+                        chosen = prev
+                    }
+                }
+                if out.diags.len() < std.u32.MAX.to_u64() {
+                    out.ro_gen_diags.push((out.diags.len().to_u32(), root))
+                }
+            }
+            out.diags.push(CheckDiag {
+                code: .CannotMutateImmutableBorrow,
+                site: g.op_site(id),
+                why: .ReadOnlyGeneric { local, param: chosen },
+            })
         }
     }
 }
@@ -310,7 +411,9 @@ priv fn check_handles_writable(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains
                 match res {
                     .Ok => ()
                     .ReadOnly => return .ReadOnly
-                    .ReadOnlyGeneric { param } => if generic is .None { generic = .Some(param) }
+                    .ReadOnlyGeneric { param } => {
+                        generic = check_prefer_generic(g, env, generic, param)
+                    }
                 }
             }
             // A `view T` lends nothing at `Element` unless `T` itself holds elements: a
@@ -392,7 +495,9 @@ priv fn check_value_handles_writable(
         match check_value_slot_writable(g, env, d, flow, cur, mut memo, sp) {
             .Ok => ()
             .ReadOnly => return .ReadOnly
-            .ReadOnlyGeneric { param } => if generic is .None { generic = .Some(param) }
+            .ReadOnlyGeneric { param } => {
+                generic = check_prefer_generic(g, env, generic, param)
+            }
         }
     }
     match generic {
