@@ -1206,7 +1206,11 @@ log_prev_req_mig=$work/prev-req-mig.log
 : > "$log_prev_req_mig"
 run_ok "--require-upgrade + prev-dir checks staged to-9.8.7.blood and UPGRADE.md" env STUB_BDEV_LOG="$log_prev_req_mig" sh "$stage" --stage --root "$r_prev_req" --version 9.8.7 --bdev "$bdev" --share-out "$work/prev-req-mig-share" --readme-out "$work/prev-req-mig/README.md" --prev-dir "$prev_sigs" --require-upgrade
 assert_ok "--require-upgrade passes staged to-9.8.7.blood, UPGRADE.md, and --strict" grep -qF "[$work/prev-req-mig-share/migrations/to-9.8.7.blood] [--upgrade] [$work/prev-req-mig-share/migrations/UPGRADE.md] [--strict]" "$log_prev_req_mig"
-run_bad "dry-run with pending upgrade.md enforces --strict when api-diff exits 1" env STUB_BDEV_API_DIFF_RC=1 sh "$stage" --stage --root "$r_prev_req" --version 9.8.7 --bdev "$bdev" --share-out "$work/prev-pend-fail-share" --readme-out "$work/prev-pend-fail/README.md" --prev-dir "$prev_sigs"
+log_prev_pend=$work/prev-pend.log
+: > "$log_prev_pend"
+run_bad "dry-run with pending upgrade.md enforces --strict when api-diff exits 1" env STUB_BDEV_LOG="$log_prev_pend" STUB_BDEV_API_DIFF_RC=1 sh "$stage" --stage --root "$r_prev_req" --version 9.8.7 --bdev "$bdev" --share-out "$work/prev-pend-fail-share" --readme-out "$work/prev-pend-fail/README.md" --prev-dir "$prev_sigs"
+assert_ok "dry-run with pending upgrade.md passes --strict and reports strict failure" grep -q 'api-diff strict coverage check failed for v9.8.7' "$last_err"
+assert_ok "dry-run with pending upgrade.md logs --strict" awk '/^CALL \[ci\] \[api-diff\]/ && /\[--strict\]/ { n++ } END { exit (n == 1) ? 0 : 1 }' "$log_prev_pend"
 
 prev_src_excl=$work/prev-src-excl
 mkdir -p "$prev_src_excl/src/std" "$prev_src_excl/src/pkg" || exit 2

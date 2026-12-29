@@ -174,6 +174,16 @@ test "api-diff explicit Owner.* glob matches only direct members of 2+-segment u
         assert run_ci_api_diff(["--old-std", "/old.sig", "--new-std", "/new.sig", "--upgrade", "/up-empty.md", "--migration", "/glob.blood", "--strict"]) == 1u8
         assert run_ci_api_diff(["--old-std", "/old.sig", "--new-std", "/new.sig", "--upgrade", "/up-glob.md", "--migration", "/empty.blood", "--strict"]) == 1u8
         assert run_ci_api_diff(["--old-std", "/old.sig", "--new-std", "/new.sig", "--upgrade", "/up-glob.md", "--migration", "/glob.blood", "--strict"]) == 0u8
+        // Removing both `redis.Client` and `redis.Client.get`: `redis.Client.*` alone must NOT
+        // satisfy `redis.Client` itself in either `--migration` or `--upgrade` mode (while bold
+        // Markdown `**redis.Client**` still counts as naming the owner).
+        std.sys.Fs.write_atomic("/own-old.sig", "pub struct redis.Client {}\npub fn redis.Client.get() -> bool\npub fn redis.ping() -> bool\n")?
+        std.sys.Fs.write_atomic("/own-new.sig", "pub fn redis.ping() -> bool\n")?
+        std.sys.Fs.write_atomic("/both.blood", "// - removed redis.Client and redis.Client.*\n")?
+        std.sys.Fs.write_atomic("/up-both.md", "# Upgrade\n\nRemoved **redis.Client** and `redis.Client.*`.\n")?
+        assert run_ci_api_diff(["--old-std", "/own-old.sig", "--new-std", "/own-new.sig", "--migration", "/glob.blood", "--strict"]) == 1u8
+        assert run_ci_api_diff(["--old-std", "/own-old.sig", "--new-std", "/own-new.sig", "--upgrade", "/up-glob.md", "--strict"]) == 1u8
+        assert run_ci_api_diff(["--old-std", "/own-old.sig", "--new-std", "/own-new.sig", "--upgrade", "/up-both.md", "--migration", "/both.blood", "--strict"]) == 0u8
         // Without --strict, undocumented symbols warn and return 0; missing file still returns 2.
         assert run_ci_api_diff(["--old-std", "/old.sig", "--new-std", "/new.sig", "--migration", "/empty.blood"]) == 0u8
         assert run_ci_api_diff(["--old-std", "/old.sig", "--new-std", "/new.sig", "--migration", "/missing.blood"]) == 2u8

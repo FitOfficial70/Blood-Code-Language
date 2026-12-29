@@ -24,8 +24,10 @@ priv struct CiApiEntry {
 
 priv fn ci_api_is_ident_byte(b: u8) -> bool { kz_isword(b) || b == '#' }
 
-priv fn ci_api_has_dot_right(haystack: str, end: u64) -> bool {
-    end + 1u64 < haystack.len && haystack.byte(end) == '.' && ci_api_is_ident_byte(haystack.byte(end + 1u64))
+priv fn ci_api_has_dot_right(s: str, end: u64) -> bool {
+    end + 1u64 < s.len()
+        && s.byte(end) == '.'
+        && (ci_api_is_ident_byte(s.byte(end + 1u64)) || s.byte(end + 1u64) == '*')
 }
 
 priv fn ci_api_has_dot_left(haystack: str, pos: u64) -> bool {
@@ -83,12 +85,14 @@ priv fn ci_api_is_valid_qual_name(name: str) -> bool {
 }
 
 /// UTF-8-safe search checking whether `haystack` contains `needle` on identifier and dotted-chain
-/// boundaries (treating `[A-Za-z0-9_#]` as identifier bytes and `.` adjacent to an identifier byte
-/// as part of the chain, while allowing sentence-ending punctuation periods). When `needle` is
-/// qualified (contains `.`), a preceding `<ident>.` also breaks the match.
+/// boundaries (treating `[A-Za-z0-9_#]` as identifier bytes and `.` followed by an identifier byte
+/// or `*` as part of the chain, while allowing sentence-ending punctuation periods). When `needle`
+/// is qualified (contains `.`), a preceding `<ident>.` also breaks the match; when `needle` ends
+/// with `*`, a trailing `*` also breaks the match (rejecting `Owner.**`).
 pub fn ci_api_contains_ident(haystack: str, needle: str) -> bool {
     if needle.len == 0u64 || needle.len > haystack.len { return false }
     let qualified: bool = needle.contains(".")
+    let ends_star: bool = needle.byte(needle.len() - 1u64) == '*'
     let from: u64 = 0u64
     while from <= haystack.len - needle.len {
         match std.text.find_sub_in(haystack, from, haystack.len, needle) {
@@ -98,6 +102,7 @@ pub fn ci_api_contains_ident(haystack: str, needle: str) -> bool {
                 let left_ok: bool = (pos == 0u64 || !ci_api_is_ident_byte(haystack.byte(pos - 1u64)))
                     && (!qualified || !ci_api_has_dot_left(haystack, pos))
                 let right_ok: bool = (end == haystack.len || !ci_api_is_ident_byte(haystack.byte(end)))
+                    && (!ends_star || end == haystack.len || haystack.byte(end) != '*')
                     && !ci_api_has_dot_right(haystack, end)
                 if left_ok && right_ok { return true }
                 from = pos + 1u64
@@ -270,30 +275,7 @@ priv fn ci_api_contains_owner_glob(haystack: str, qualified: str) -> bool {
     let first: u8 = qualified.byte(pdot + 1u64)
     if first < 'A' || first > 'Z' { return false }
     let owner: str = qualified[0u64..dot]
-    let needle: str = "${owner}.*"
-    let nlen: u64 = needle.len()
-    let hlen: u64 = haystack.len()
-    if nlen > hlen { return false }
-    let from: u64 = 0u64
-    while from <= hlen - nlen {
-        match std.text.find_sub_in(haystack, from, hlen, needle) {
-            .None => return false,
-            .Some(pos) => {
-                let end: u64 = pos + nlen
-                let left_ok: bool = (pos == 0u64 || !ci_api_is_ident_byte(haystack.byte(pos - 1u64)))
-                    && !ci_api_has_dot_left(haystack, pos)
-                let right_star: bool = end < hlen && haystack.byte(end) == '*'
-                let right_dot_star: bool = end + 1u64 < hlen && haystack.byte(end) == '.' && haystack.byte(end + 1u64) == '*'
-                let right_ok: bool = (end == hlen || !ci_api_is_ident_byte(haystack.byte(end)))
-                    && !right_star
-                    && !right_dot_star
-                    && !ci_api_has_dot_right(haystack, end)
-                if left_ok && right_ok { return true }
-                from = pos + 1u64
-            },
-        }
-    }
-    false
+    ci_api_contains_ident(haystack, "${owner}.*")
 }
 
 @derive(Copy, Eq)
@@ -422,7 +404,7 @@ priv fn ci_api_report_migration_missing(rendered: str, mig_text: str, label: str
     if missing.len() == 0u64 { return .Ok(false) }
     std.sys.Stdio.eprintln("api-diff: ${missing.len()} undocumented removed/changed symbol(s) in ${label}:")
     for sym in missing { std.sys.Stdio.eprintln("  - ${sym}") }
-    std.sys.Stdio.eprintln("  fix: add a .Note/.Rename rule naming each qualified symbol or explicit Owner.* (or a header // - bullet when reverting an unreleased change) to an unreleased releases/migrations/to-<next>.blood")
+    std.sys.Stdio.eprintln("  fix: add a .Note/.Rename rule with a concrete qualified symbol (put explicit Owner.* globs in a .Note message or header // - bullet; use // - when reverting an unreleased change) in an unreleased releases/migrations/to-<next>.blood")
     .Ok(true)
 }
 
