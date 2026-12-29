@@ -43,7 +43,15 @@
 //   `http.ReactorTlsHandshake.*`, `http.ReactorTlsStream.*`, `http.Socket.*`,
 //   `http.WsConn.*`, `otel.grpc.Exporter.*`, `pg.Conn.*`, `pg.CopyIn.*`,
 //   `redis.Client.*`, `sql.pg.Pool.*`, `tls.io.Handshake.*`, `tls.io.Stream.*`,
-//   and `ui.terminal.WsSession.*`.
+//   and `ui.terminal.WsSession.*` (common-leaf methods are omitted as
+//   individual `.Note` rules to avoid noisy `blood rewrite` hits; use the
+//   type-keyed `.Note` entries below and this `Owner.*` list). Packages that
+//   directly name `tls.Tls` or provide a `tls.Tls` layer must also add
+//   `Dep { name: "tls", source: .Blood, caps: [.Fs] }` (or in `test_deps` for
+//   test-only callers) in `package.blood`, remove any duplicate `Grant` for
+//   `tls`, and run `blood pkg lock` (`blood rewrite` does not edit manifests).
+//   Users of `proto.gen` / `bproto --grpc` must regenerate `.grpc.blood`
+//   sidecars because generated `needs` clauses now include `tls.Tls`.
 // - Removed `http.ClientTls` and `tls.UnauditedStore` direct members (use
 //   `tls.Tls` with a provided layer such as `tls.Unaudited` or `tls.Disabled`):
 //   `http.ClientTls.*`, `http.ClientTls.Conn.*`, `http.ClientTls.Issuer.*`,
@@ -55,6 +63,10 @@
 //   `std.compress.zstd.compress_with_scratch_into` keeps the same parameter and
 //   return types (reformatted onto multiple lines alongside new
 //   `compress_options_with_scratch_into`).
+// - MCP `server/discover` wire change: `supportedVersions` (and
+//   `mcp.unsupported_protocol_version`'s `data.supported`) now lists only
+//   modern-era protocol versions (`["2026-07-28"]`), omitting handshake-era
+//   `2025-11-25` and `2025-06-18`.
 
 Migration {
     schema_version: 1
@@ -64,6 +76,7 @@ Migration {
         .Note { symbol: "bsqlite.Val", message: "adds LitJsonText { off: u32, len: u32 } and AggJsonText { off: u32, len: u32 }, and changes JsonText to index the row buffer instead of the aggregate buffer (use AggJsonText for aggregate or temporary JSON slices); update exhaustive matches", origin: .Blood }
         .Note { symbol: "bsqlite.acid.main", message: "removed from pkg/bsqlite; the standalone oracle harness moved from pkg/bsqlite/oracle/ to tools/bsqlite-trust/oracle/", origin: .Blood }
         .Note { symbol: "grpc.AcceptedEncodings", message: "now a struct { pub gzip: bool = false, pub deflate: bool = false, pub zstd: bool = false } (identity is implicit), replacing enum { IdentityOnly, IdentityOrGzip }", origin: .Blood }
+        .Note { symbol: "grpc.Channel", message: "open, call/stream, cancel, release, and close methods now require tls.Tls in needs (provide tls.Disabled for cleartext-only callers)", origin: .Blood }
         .Note { symbol: "grpc.Compression", message: "adds Deflate and Zstd (also recognized by Compression.from_wire and parse_encoding); update exhaustive matches", origin: .Blood }
         .Note { symbol: "grpc.RequestHead", message: "replaces accepts_gzip: bool with accepted_encodings: grpc.AcceptedEncodings; read .accepted_encodings.gzip", origin: .Blood }
         .Note { symbol: "grpc.ServerCall.enable_gzip_response", message: "removed; call ServerCall.enable_response_encoding(.Gzip) (unsupported opt-ins keep the active codec; .Identity disables before headers)", origin: .Blood }
@@ -122,7 +135,7 @@ Migration {
         .Note { symbol: "jwt.verify_typed", message: "now declares needs { crypto.Crypto }", origin: .Blood }
         .Note { symbol: "mcp.Catalog.Spec", message: "adds tools_page_size: Option<u64> = .None (.Some(0) fails Catalog.new with InvalidConfig); update exhaustive patterns without ..", origin: .Blood }
         .Note { symbol: "mcp.DEFAULT_MAX_MESSAGE_BYTES", message: "raised from 4 MiB (4_194_304) to 16 MiB (16_777_216) to match jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES; set Session.Config.max_message_bytes explicitly to keep 4 MiB", origin: .Blood }
-        .Note { symbol: "mcp.Error.Kind", message: "adds InvalidJsonValue variant (raised by mcp.JsonValue.parse, from_value, and from_typed); update exhaustive matches", origin: .Blood }
+        .Note { symbol: "mcp.Error.Kind", message: "adds InvalidJsonValue variant (raised by mcp.JsonValue.parse, from_value, from_typed, and mcp.Tool.Result.structured); update exhaustive matches", origin: .Blood }
         .Note { symbol: "mcp.Event", message: "adds Request { request: mcp.RawRequest } variant (yielded only when Session.Config.unhandled_requests is .Forward); update exhaustive matches", origin: .Blood }
         .Note { symbol: "mcp.RequestMetadata", message: "adds client_capabilities: Option<mcp.JsonObject> = .None (2026-07-28 requests only) and raw: Option<mcp.JsonObject> = .None (verbatim compact params._meta); update exhaustive patterns without ..", origin: .Blood }
         .Note { symbol: "mcp.Resource.Contents", message: "adds meta: Option<mcp.JsonObject> = .None to both Text and Blob variants (emitted as _meta in resources/read and embedded Content.Resource; update exhaustive patterns without ..)", origin: .Blood }
@@ -130,23 +143,36 @@ Migration {
         .Note { symbol: "mcp.Session.reply_resource_contents", message: "adds cache: Option<mcp.CachePolicy> = .None and now fails { mcp.Error } (Error.Kind.InvalidConfig on negative ttl, validated before consuming the pending CallId); propagate with ? or handle the error", origin: .Blood }
         .Note { symbol: "mcp.Tool", message: "adds meta: Option<mcp.JsonObject> = .None (emitted as _meta on tools/list) and visibility: mcp.Tool.Visibility = .Listed (.Unlisted stays callable via tools/call), and changes output_schema from Option<mcp.Schema> to Option<mcp.JsonObject> (SEP-2106; convert an existing Schema with .into_object()); update exhaustive patterns without ..", origin: .Blood }
         .Note { symbol: "mcp.Tool.Result", message: "adds meta: Option<mcp.JsonObject> = .None (emitted as _meta on tools/call; on 2026-07-28, caller-supplied io.modelcontextprotocol/serverInfo is stripped in favor of the server-owned entry) and changes structured from Option<mcp.JsonObject> to Option<mcp.JsonValue> (SEP-2106; .Some(null) emits structuredContent: null, convert an existing JsonObject with .into_value()); update exhaustive patterns without ..", origin: .Blood }
+        .Note { symbol: "mcp.Tool.Result.structured", message: "now accepts any JSON value via JsonValue.from_typed (validate with JsonObject.from_typed first when rejecting non-objects for handshake-era 2025-* clients) and fails with Error.Kind.InvalidJsonValue instead of InvalidJsonObject on invalid JSON", origin: .Blood }
         .Note { symbol: "mcp.Tool.with_output_schema", message: "now takes move schema: mcp.JsonObject instead of mcp.Schema (SEP-2106; pass JsonObject.parse(...) or schema.into_object())", origin: .Blood }
+        .Note { symbol: "mcp.events.sign_webhook", message: "now declares needs { crypto.Crypto } and fails { Error, crypto.Error } (new in v0.0.27; affects dev trackers only)", origin: .Blood }
+        .Note { symbol: "mcp.events.verify_webhook", message: "now declares needs { crypto.Crypto } and fails { Error, crypto.Error } (new in v0.0.27; affects dev trackers only)", origin: .Blood }
         .Note { symbol: "mcp.http.Error.Kind", message: "adds BodyTooLarge variant (raised by mcp.http.from_http_request when body exceeds max_body_bytes); update exhaustive matches", origin: .Blood }
         .Note { symbol: "mcp.resource_not_found", message: "adds optional message: str = \"Resource not found\" parameter (existing 1-arg calls keep working; function-value references must match the new signature)", origin: .Blood }
+        .Note { symbol: "mcp.unsupported_protocol_version", message: "data.supported now lists only modern-era protocol versions ([\"2026-07-28\"]), omitting handshake-era 2025-11-25 and 2025-06-18", origin: .Blood }
         .Note { symbol: "otel.Link", message: "adds locality_known: bool = true (false when decoded OTLP Link.flags clears HAS_IS_REMOTE 0x100; update exhaustive Link { ... } patterns without ..); use Link.locality() and Link.otlp_flags() instead of context.otlp_flags() to preserve unknown locality", origin: .Blood }
         .Note { symbol: "otel.Span", message: "replaces parent_is_remote: bool = false with parent_locality: otel.Locality = .Local (.Unknown, .Local, .Remote)", origin: .Blood }
         .Note { symbol: "otel.SpanData", message: "replaces parent_is_remote: bool = false with parent_locality: otel.Locality = .Local (.Unknown, .Local, .Remote); decoded OTLP spans with HAS_IS_REMOTE (0x100) clear now decode as .Unknown and re-encode without bit 8", origin: .Blood }
+        .Note { symbol: "otel.grpc.Exporter", message: "export_traces, export_spans, export_metrics, and export_logs now require tls.Tls in needs (provide tls.Disabled for cleartext-only callers)", origin: .Blood }
         .Note { symbol: "otel.http.Config", message: "timeout now caps total per-export time across attempts and backoff sleeps (instead of each attempt); adds jitter: bool = true (full jitter on exponential backoff; update exhaustive Config { ... } patterns without ..)", origin: .Blood }
         .Note { symbol: "otel.http.LogSink", message: "exported log and trace resources now merge service_name over otel.Resource.standard() (adding telemetry.sdk.{name,language,version}, and falling back to service.name=unknown_service when service_name is empty); LogSink.Config.service_name still defaults to \"blood\"", origin: .Blood }
         .Note { symbol: "otel.resource_from_env", message: "now merges OTEL_RESOURCE_ATTRIBUTES and OWS-trimmed OTEL_SERVICE_NAME (OWS-only treated as unset) over Resource.standard() (service.name=unknown_service, telemetry.sdk.name=blood-otel, telemetry.sdk.language=blood, telemetry.sdk.version); the 4 defaults reserve slots in the 128-attribute cap, and callers combining explicit attributes should use resource_from_env().merge(explicit) rather than explicit.merge(resource_from_env())", origin: .Blood }
+        .Note { symbol: "pg.Conn", message: "I/O, query, transaction, COPY, notification, and close methods now require tls.Tls in needs (provide tls.Disabled for cleartext-only callers)", origin: .Blood }
+        .Note { symbol: "pg.CopyIn", message: "open, write, finish, and abort now require tls.Tls in needs (provide tls.Disabled for cleartext-only callers)", origin: .Blood }
         .Note { symbol: "pg.ScramClient.handle_server_first", message: "now requires crypto.Crypto in needs", origin: .Blood }
         .Note { symbol: "pg.connect", message: "now requires crypto.Crypto and tls.Tls in needs", origin: .Blood }
         .Note { symbol: "pg.connect_with_roots", message: "now requires crypto.Crypto and tls.Tls in needs", origin: .Blood }
         .Note { symbol: "pg.connect_with_stream", message: "now requires crypto.Crypto and tls.Tls in needs", origin: .Blood }
         .Note { symbol: "pg.connect_with_stream_roots", message: "now requires crypto.Crypto and tls.Tls in needs", origin: .Blood }
+        .Note { symbol: "proto.gen.generate_all_grpc", message: "generated .grpc.blood stubs now include tls.Tls in needs; regenerate existing .grpc.blood sidecars (e.g. via bproto --grpc) and declare tls in package.blood deps", origin: .Blood }
+        .Note { symbol: "proto.gen.generate_grpc_content", message: "generated .grpc.blood stubs now include tls.Tls in needs; regenerate existing .grpc.blood sidecars (e.g. via bproto --grpc) and declare tls in package.blood deps", origin: .Blood }
+        .Note { symbol: "proto.gen.generate_grpc_file", message: "generated .grpc.blood stubs now include tls.Tls in needs; regenerate existing .grpc.blood sidecars (e.g. via bproto --grpc) and declare tls in package.blood deps", origin: .Blood }
+        .Note { symbol: "proto.gen.generate_selected_grpc", message: "generated .grpc.blood stubs now include tls.Tls in needs; regenerate existing .grpc.blood sidecars (e.g. via bproto --grpc) and declare tls in package.blood deps", origin: .Blood }
+        .Note { symbol: "redis.Client", message: "connect, command, pipeline, next_push, and close methods now require tls.Tls in needs (provide tls.Disabled for cleartext-only callers)", origin: .Blood }
         .Note { symbol: "regex.PcreOptions", message: "adds script_extensions: bool = true (set false to match bare Unicode script properties without Script_Extensions); update exhaustive patterns without ..", origin: .Blood }
         .Note { symbol: "sql.pg.Open", message: "now requires crypto.Crypto and tls.Tls in needs", origin: .Blood }
         .Note { symbol: "sql.pg.OpenWithRoots", message: "now requires crypto.Crypto and tls.Tls in needs", origin: .Blood }
+        .Note { symbol: "sql.pg.Pool", message: "close, discard, evict_expired, and release now require tls.Tls in needs (acquire* and warmup* require both crypto.Crypto and tls.Tls)", origin: .Blood }
         .Note { symbol: "sql.pg.Pool.acquire", message: "now requires crypto.Crypto and tls.Tls in needs", origin: .Blood }
         .Note { symbol: "sql.pg.Pool.acquire_with_roots", message: "now requires crypto.Crypto and tls.Tls in needs", origin: .Blood }
         .Note { symbol: "sql.pg.Pool.warmup", message: "now requires crypto.Crypto and tls.Tls in needs", origin: .Blood }
@@ -176,6 +202,7 @@ Migration {
         .Note { symbol: "tls.io.Wire.step_client_handshake", message: "removed; call tls.io.Wire.step_handshake(mut w, conn: tls.Conn) -> tls.Step (requires needs { tls.Tls })", origin: .Blood }
         .Note { symbol: "ui.FieldLine", message: "now sealed against external struct literals and ..base spreads (added private line_h field); construct ui.TextField {} using its defaulted line field instead", origin: .Blood }
         .Note { symbol: "ui.doc.Change", message: "now private (internal to ui.doc.History); no external replacement", origin: .Blood }
+        .Note { symbol: "ui.terminal.WsSession", message: "connect, connect_with_framing, poll_event, send_input, close, and abort now require tls.Tls in needs (provide tls.Disabled for cleartext-only callers)", origin: .Blood }
         .Note { symbol: "ui.terminal.send_pty_resize_http", message: "now requires tls.Tls in needs", origin: .Blood }
         .Note { symbol: "verify.WitnessOrigin", message: "Trial.campaign_seed is now Option<u64> (.Some on fresh runs, .None on strict bt1_ replays because the token encodes only trial_seed)", origin: .Blood }
         .Note { symbol: "vt.MouseEncoding", message: "SgrPixel (DEC mode 1016) mouse reports encoded via vt.encode_mouse_into now emit 1-based pixel coordinates (px_x + 1, px_y + 1) instead of 0-based; MouseEvent.px_x and px_y stay 0-based", origin: .Blood }
