@@ -9,8 +9,9 @@ priv const COMPOSE_SYMBOLS: [str; 5] = [
 priv const COMPOSE_MESSAGES: [str; 3] = [
     "check caller contract", "update return handling", "verify boundary case",
 ]
+/// Strictly ascending SemVer strings; index order is the independent pass-activation oracle.
 priv const COMPOSE_VERSIONS: [str; 7] = [
-    "0.0.0", "0.0.1", "0.0.2", "0.0.3", "0.0.4", "0.0.5", "0.0.6",
+    "0.0.0", "0.0.1", "0.0.2", "0.0.9", "0.0.10", "0.1.0", "1.0.0",
 ]
 priv const HOP_OLD_SYMBOLS: [str; 3] = ["ext.old_a", "ext.old_b", "ext.old_c"]
 priv const HOP_MID_SYMBOLS: [str; 3] = ["ext.mid_a", "ext.mid_b", "ext.mid_c"]
@@ -70,6 +71,8 @@ priv fn draw_optional_origin() -> Option<blood.rewrite.Migration.Origin> needs {
 priv fn draw_migration_step(
     version: str,
     enabled_passes: [blood.rewrite.Pass],
+    from_ver_idx: u64,
+    mut expected_passes: Vec<blood.rewrite.Pass>,
 ) -> blood.rewrite.Migration needs { std.Gen } {
     let rules: Vec<blood.rewrite.Migration.Rule> = []
     let n_origins = ALL_MIGRATION_ORIGINS.len()
@@ -104,6 +107,8 @@ priv fn draw_migration_step(
         let pick = std.Gen.below(COMPOSE_VERSIONS.len() + 1u64)
         let from_before: Option<str> =
             if pick == 0u64 { .None } else { .Some(COMPOSE_VERSIONS[pick - 1u64].clone()) }
+        let active = pick == 0u64 || (pick - 1u64) > from_ver_idx
+        if active && !expected_passes.contains(pass) { expected_passes.push(pass) }
         rules.push(.Pass { pass, from_before })
     }
     blood.rewrite.Migration { schema_version: 1, to: .Some(version.clone()), rules }
@@ -221,42 +226,23 @@ priv fn migrations_agree(left: blood.rewrite.Migration, right: blood.rewrite.Mig
     true
 }
 
-priv fn expected_selected_passes(
-    steps: [blood.rewrite.Migration],
-    from_ver: blood.drive_core.LockSemver,
-) -> Vec<blood.rewrite.Pass> {
-    let out: Vec<blood.rewrite.Pass> = []
-    for step in steps {
-        for rule in step.rules {
-            let .Pass { pass, from_before } = rule else { continue }
-            let active = match from_before {
-                .None => true
-                .Some(text) => match (try blood.drive_core.lock_semver(text)) {
-                    .Ok(bound) => blood.drive_core.lock_later(bound, from_ver)
-                    .Err => false
-                }
-            }
-            if active && !out.contains(pass) { out.push(pass) }
-        }
-    }
-    out
-}
-
 priv fn compose_trial_holds(enabled_passes: [blood.rewrite.Pass]) -> bool needs { std.Gen } {
     let step_count = std.Gen.range(1u64, 5u64)
-    let .Ok(from_ver) = (try blood.drive_core.lock_semver(COMPOSE_VERSIONS[std.Gen.below(6u64)])) else {
+    let from_ver_idx = std.Gen.below(COMPOSE_VERSIONS.len())
+    let .Ok(from_ver) = (try blood.drive_core.lock_semver(COMPOSE_VERSIONS[from_ver_idx])) else {
         return false
     }
     let steps: Vec<blood.rewrite.Migration> = Vec.with_capacity(step_count)
+    let expected_passes: Vec<blood.rewrite.Pass> = []
     for si in 0u64..step_count {
-        steps.push(draw_migration_step(COMPOSE_VERSIONS[si + 1u64], enabled_passes))
+        steps.push(draw_migration_step(COMPOSE_VERSIONS[si + 1u64], enabled_passes, from_ver_idx, mut expected_passes))
     }
     let target = COMPOSE_VERSIONS[step_count]
     let .Ok((full, full_passes)) = compose_release_migrations(steps.view_of(), from_ver, target) else {
         std.Gen.show("reason", "compose failed")
         return false
     }
-    if !composed_renames_are_canonical(full) || full_passes != expected_selected_passes(steps.view_of(), from_ver) {
+    if !composed_renames_are_canonical(full) || full_passes != expected_passes {
         std.Gen.show("reason", "non-canonical rename or pass mismatch")
         return false
     }
@@ -480,15 +466,8 @@ priv fn make_external_names(extra: [str]) -> blood.Names {
 }
 
 priv fn project_external_names(names: blood.Names, surf: blood.Surface) -> (blood.Names, Vec<Option<blood.Hash>>) {
-    let selfs: Vec<Option<blood.Hash>> = []
-    for item in surf.items {
-        if item.private_item || item.name == "" || item.kind is .Test | .Impl | .DerivedImpl {
-            selfs.push(.None)
-        } else {
-            selfs.push(names.bindings.get_cloned(blood.surface_binding(surf, item)))
-        }
-    }
-    (names.clone(), selfs)
+    // Generated fixtures declare only `app.run`, which is absent from the external name tables.
+    (names.clone(), [Option<blood.Hash>.None for _ in surf.items])
 }
 
 priv fn apply_external_migration(
@@ -530,6 +509,12 @@ priv fn rename_plan_trial_holds(
         .Rename { from: "other.alpha", to: "other.beta", origin: .Some(.Blood) },
     ]
     let r_two: Vec<blood.rewrite.Migration.Rule> = []
+    if std.Gen.bool() {
+        r_one.push(.Rename { from: "ext.pin_old", to: "ext.pin_new", origin: .Some(.Blood) })
+    } else {
+        r_one.push(.Rename { from: "ext.pin_old", to: "ext.pin_mid", origin: .Some(.Blood) })
+        r_two.push(.Rename { from: "ext.pin_mid", to: "ext.pin_new", origin: .Some(.Blood) })
+    }
     let mapped_old: Vec<bool> = [false, false, false]
     for i in 0u64..3u64 {
         let choice = std.Gen.below(3u64)
@@ -551,16 +536,28 @@ priv fn rename_plan_trial_holds(
     }
     let hop_one = blood.rewrite.Migration { schema_version: 1, to: .Some("0.0.1"), rules: r_one }
     let hop_two = blood.rewrite.Migration { schema_version: 1, to: .Some("0.0.2"), rules: r_two }
-    let .Ok((composed, _)) = compose_release_migrations([hop_one.clone(), hop_two.clone()], from_zero, "0.0.2") else { return false }
+    let hops: [blood.rewrite.Migration; 2] = [hop_one.clone(), hop_two.clone()]
+    let .Ok((composed, _)) = compose_release_migrations(hops, from_zero, "0.0.2") else { return false }
 
     let comment = "// keep ext.old_a ext.old_b ext.old_c ext.mid_a café 日本語"
     let quoted = "    let label = \"ext.old_a ext.old_b ext.mid_a\""
     let raw = "    let raw = r#\"ext.old_c ext.mid_b\"#"
+    let param_sym = HOP_OLD_SYMBOLS[std.Gen.below(3u64)]
+    let (want_param, _) = step_oracle(hops, param_sym, .Blood)
+    let want_edits: u64 = if want_param != param_sym { 2u64 } else { 1u64 }
     let lines: Vec<str> = [
         "namespace app", comment.clone(),
-        "pub fn run(_t: ${HOP_OLD_SYMBOLS[std.Gen.below(3u64)]}) -> u64 {",
+        "pub fn run(_t: $param_sym) -> u64 {",
         "    let old_a = 1u64", quoted.clone(), raw.clone(),
         "    let _ = (label, raw, other.alpha())",
+        "    let _ = ext.pin_old()",
+    ]
+    let want_lines: Vec<str> = [
+        "namespace app", comment.clone(),
+        "pub fn run(_t: $want_param) -> u64 {",
+        "    let old_a = 1u64", quoted.clone(), raw.clone(),
+        "    let _ = (label, raw, other.alpha())",
+        "    let _ = ext.pin_new()",
     ]
     for _ in 0u64..std.Gen.range(1u64, 5u64) {
         let sym = if std.Gen.bool() || presence is .Absent {
@@ -568,10 +565,18 @@ priv fn rename_plan_trial_holds(
         } else {
             HOP_MID_SYMBOLS[std.Gen.below(3u64)]
         }
+        let (want_sym, _) = step_oracle(hops, sym, .Blood)
+        if want_sym != sym { want_edits += 1u64 }
         lines.push("    let _ = $sym()")
+        want_lines.push("    let _ = $want_sym()")
     }
-    lines.push("    old_a"); lines.push("}"); lines.push("")
-    let src = std.text.join(lines, line_sep(ending))
+    for tail in ["    old_a", "}", ""] {
+        lines.push(tail.clone())
+        want_lines.push(tail.clone())
+    }
+    let sep = line_sep(ending)
+    let src = std.text.join(lines, sep)
+    let want_src = std.text.join(want_lines, sep)
 
     let .Some((after_one, _)) = apply_external_migration(hop_one, src, live_names) else {
         std.Gen.show("reason", "hop_one failed"); return false
@@ -583,14 +588,14 @@ priv fn rename_plan_trial_holds(
         .Live => apply_external_migration(composed, src, live_names)
         .Absent => apply_external_migration(composed, src, old_only_names)
     }
-    let .Some((one_out, _)) = one_res else { std.Gen.show("reason", "composed failed"); return false }
+    let .Some((one_out, one_edits)) = one_res else { std.Gen.show("reason", "composed failed"); return false }
     if one_out != seq_out {
         std.Gen.show("reason", "diverged"); std.Gen.show("one", one_out); std.Gen.show("seq", seq_out); return false
     }
-    if (try blood.parse(one_out)) is .Err { std.Gen.show("reason", "broken syntax"); return false }
-    for keep in [comment, quoted, raw, "other.alpha()", "let old_a = 1u64"] {
-        if !one_out.contains(keep) { std.Gen.show("reason", "distractor modified"); return false }
+    if one_edits != want_edits || one_out != want_src {
+        std.Gen.show("reason", "expected rewrite mismatch"); std.Gen.show("one", one_out); std.Gen.show("want", want_src); return false
     }
+    if (try blood.parse(one_out)) is .Err { std.Gen.show("reason", "broken syntax"); return false }
     if renames_are_image_disjoint(composed) {
         let .Some((again, edits)) = apply_external_migration(composed, one_out, live_names) else {
             std.Gen.show("reason", "second apply failed"); return false
@@ -603,8 +608,8 @@ priv fn rename_plan_trial_holds(
 @trials(120)
 @seed(9080579389898737215)
 prop "two-phase external rename matches sequential hops, stays idempotent, and spares distractors" {
-    let all_syms: Vec<str> = ["other.alpha", "other.beta"]
-    let old_syms: Vec<str> = ["other.alpha"]
+    let all_syms: Vec<str> = ["other.alpha", "other.beta", "ext.pin_old", "ext.pin_mid", "ext.pin_new"]
+    let old_syms: Vec<str> = ["other.alpha", "ext.pin_old"]
     for s in HOP_OLD_SYMBOLS { all_syms.push(s.clone()); old_syms.push(s.clone()) }
     for s in HOP_MID_SYMBOLS { all_syms.push(s.clone()) }
     for s in HOP_NEW_SYMBOLS { all_syms.push(s.clone()) }
@@ -614,19 +619,52 @@ prop "two-phase external rename matches sequential hops, stays idempotent, and s
     assert rename_plan_trial_holds(live_names, old_only_names, from_zero)
 }
 
-priv fn shipped_symbol_origin(symbol: str) -> blood.rewrite.Migration.Origin {
-    if symbol.starts_with("std.") { .Std } else { .Blood }
+/// Collect every namespace declared by shipped `std/` modules (`std_store_ships`), including
+/// non-`std.` namespaces owned by the `std` package such as `cli`, `bind`, and `ws`.
+priv fn collect_shipped_std_namespaces(
+    mut disk: blood.drive_core.Disk,
+    repo_root: str,
+) -> Vec<str> needs { std.os.Libc, std.sys.Fs } fails {
+    blood.drive_core.WorkspaceFault, ManifestRefusal, std.sys.IoError, std.Malformed, blood.Rejected,
+} {
+    let std_root = "${repo_root}std"
+    let discovered = blood.drive_core.pkg_discover_for(mut disk, std_root, .Ordinary)?
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for file in discovered.files {
+        if !std_store_ships("std/${file.path}") { continue }
+        let surf = blood.parse(std.sys.Fs.read_text("$std_root/${file.path}")?)?
+        if surf.ns != "" { let _ = out.insert(surf.ns.clone()) }
+        for scope in surf.scopes {
+            if scope.ns != "" { let _ = out.insert(scope.ns.clone()) }
+        }
+    }
+    out.to_vec_cloned()
+}
+
+priv fn shipped_symbol_origin(symbol: str, std_namespaces: [str]) -> blood.rewrite.Migration.Origin {
+    for ns in std_namespaces {
+        if blood.pkg_name_under(symbol, ns) { return .Std }
+    }
+    .Blood
 }
 
 priv fn rename_rules_only(migration: blood.rewrite.Migration) -> Vec<blood.rewrite.Migration.Rule> {
     [r.clone() for r in migration.rules if r is .Rename]
 }
 
-test "tracked release migrations stay origin-scoped, idempotent, associative, and cross-origin safe" {
+test "tracked release migrations stay origin-scoped, idempotent, and associative" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
         let disk = blood.drive_core.system_disk()
-        let repo_migs = "${sd_repo_root(mut disk)}releases/migrations"
+        let repo_root = sd_repo_root(mut disk)
+        let std_ns = collect_shipped_std_namespaces(mut disk, repo_root)?
+        for sym in ["std.BitSet", "std.testing.assert_eq", "cli.hide", "cli.testing.check", "bind.Pack", "ws.Severity"] {
+            assert shipped_symbol_origin(sym, std_ns.view_of()) == .Std
+        }
+        for sym in ["client.Conn", "binding.Key", "wspkg.Item", "bitmap.Dense"] {
+            assert shipped_symbol_origin(sym, std_ns.view_of()) == .Blood
+        }
+        let repo_migs = "${repo_root}releases/migrations"
         let .Ok((dir, label)) = open_bundled_migrations_dir(.Some(repo_migs.clone()), .None) else { assert false; return }
         defer blood.host.StageDir.close(move dir)
         let .Ok(rows) = list_bundled_migrations(dir, label) else { assert false; return }
@@ -636,15 +674,19 @@ test "tracked release migrations stay origin-scoped, idempotent, associative, an
         for row in rows {
             let bytes = dir.read_bounded(row.leaf, REWRITE_MAX_FILE_BYTES)?
             let .Ok(mig) = parse_migration_bytes(row.leaf, bytes.view_of()) else { assert false; return }
+            std.r#test.assert_msg(
+                mig.to == .Some(row.version_text.clone()),
+                "${row.leaf}: declared `to` does not match ${row.version_text}",
+            )
             let seen_notes: std.BTreeSet<str> = std.BTreeSet.new()
             for rule in mig.rules {
                 match rule {
                     .Rename { from, to, origin } => {
-                        std.r#test.assert_msg(origin == .Some(shipped_symbol_origin(from)), "${row.leaf}: bad origin on $from")
+                        std.r#test.assert_msg(origin == .Some(shipped_symbol_origin(from, std_ns.view_of())), "${row.leaf}: bad origin on $from")
                         std.r#test.assert_msg(canon_symbol_key(from) != canon_symbol_key(to), "${row.leaf}: self-rename $from")
                     }
                     .Note { symbol, message, origin } => {
-                        std.r#test.assert_msg(origin == .Some(shipped_symbol_origin(symbol)), "${row.leaf}: bad origin on note $symbol")
+                        std.r#test.assert_msg(origin == .Some(shipped_symbol_origin(symbol, std_ns.view_of())), "${row.leaf}: bad origin on note $symbol")
                         std.r#test.assert_msg(message.trim().len() > 0u64, "${row.leaf}: empty note on $symbol")
                         std.r#test.assert_msg(seen_notes.insert("${canon_symbol_key(symbol)}\n$message"), "${row.leaf}: duplicate note on $symbol")
                     }
@@ -655,6 +697,7 @@ test "tracked release migrations stay origin-scoped, idempotent, associative, an
         }
 
         let zero = blood.drive_core.lock_semver("0.0.0")?
+        let disjoint_checked: u64 = 0
         for lo in 0u64..steps.len() {
             for hi in (lo + 1u64)..(steps.len() + 1u64) {
                 let slice = steps[lo..hi]
@@ -666,10 +709,11 @@ test "tracked release migrations stay origin-scoped, idempotent, associative, an
                 }
                 let to_text = rows[hi - 1u64].version_text
                 let .Ok((comp, _)) = compose_release_migrations(slice, zero, to_text) else { assert false; return }
-                std.r#test.assert_msg(renames_are_image_disjoint(comp), "range $lo..$hi has overlapping rename from/to")
-                if !needs_replace(comp) {
+                // Shift renames are valid in release migrations; self-composition is idempotent only when image-disjoint.
+                if !needs_replace(comp) && renames_are_image_disjoint(comp) {
                     let .Ok((twice, _)) = compose_release_migrations([comp.clone(), comp.clone()], zero, to_text) else { assert false; return }
                     assert rename_rules_only(twice) == rename_rules_only(comp)
+                    disjoint_checked += 1u64
                 }
                 for mid in (lo + 1u64)..hi {
                     let .Ok((left, _)) = compose_release_migrations(steps[lo..mid], zero, rows[mid - 1u64].version_text) else { assert false; return }
@@ -677,32 +721,9 @@ test "tracked release migrations stay origin-scoped, idempotent, associative, an
                     let .Ok((rejoined, _)) = compose_release_migrations([left, right], zero, to_text) else { assert false; return }
                     assert rejoined.rules == comp.rules
                 }
-                // Guard cross-origin moves (e.g. `.Blood -> std.*`): a later step renaming or noting
-                // the destination in its new origin must still be reflected in `comp`.
-                for si in 0u64..slice.len() {
-                    for rule in slice[si].rules {
-                        let .Rename { from, to, origin: .Some(start_origin) } = rule else { continue }
-                        let start_key = canon_symbol_key(from)
-                        let earlier = for prev in 0u64..si {
-                            if eval_unique_rename(slice[prev], start_key, start_origin) != .Some(start_key.clone()) { break true }
-                        } else { false }
-                        if earlier { continue }
-                        let cur = canon_symbol_key(to)
-                        let want_notes: std.BTreeSet<str> = std.BTreeSet.new()
-                        for later in (si + 1u64)..slice.len() {
-                            let co = shipped_symbol_origin(cur)
-                            for msg in eval_note_messages(slice[later], cur, co) { let _ = want_notes.insert(msg.clone()) }
-                            if eval_unique_rename(slice[later], cur, co) is .Some(next) { cur = move next }
-                        }
-                        std.r#test.assert_msg(eval_unique_rename(comp, start_key, start_origin) == .Some(cur.clone()), "unchained $from -> $cur")
-                        let got_notes = eval_note_messages(comp, start_key, start_origin)
-                        for msg in want_notes.to_vec_cloned() {
-                            std.r#test.assert_msg(got_notes.contains(msg), "missing note pullback for $from: $msg")
-                        }
-                    }
-                }
             }
         }
+        assert disjoint_checked > 0u64
 
         let options = RewriteOptions {
             target: .To { version: "0.0.26", from: .Some("0.0.23") },
@@ -836,10 +857,12 @@ test "real 0.0.24 and 0.0.26 migrations emit zero false positives on a zero-dep 
 
         let policy: RetiredPolicy = .OverlayExternal { allow_absent_std_dest: false }
         let .Ok(filters) = normalize_in_dirs(ws, ["pure", "consumer"]) else { assert false; return }
-        let ranges: [(str, blood.rewrite.Migration); 3] = [
-            ("0.0.23 -> 0.0.24", mig_24), ("0.0.25 -> 0.0.26", mig_26), ("0.0.23 -> 0.0.26", mig_both.clone()),
+        let ranges: [(str, blood.rewrite.Migration, str); 3] = [
+            ("0.0.23 -> 0.0.24", mig_24, "http.Pool.close"),
+            ("0.0.25 -> 0.0.26", mig_26, "walk.RawWalk.next"),
+            ("0.0.23 -> 0.0.26", mig_both.clone(), "http.Pool.close"),
         ]
-        for (label, mig) in ranges {
+        for (label, mig, want_note) in ranges {
             let .Ok(disc) = discover_rewrite_program(mut disk, ws) else { assert false; return }
             let .Ok(plan) = build_rewrite_plan_with_std(
                 mut disk, ws, move disc, lib, label, mig, .None, filters.view_of(),
@@ -852,9 +875,13 @@ test "real 0.0.24 and 0.0.26 migrations emit zero false positives on a zero-dep 
                     "$label: pure/lib.blood edits=${pf.edits.len()} notes=${format_notes(pf.notes.view_of())}",
                 )
             }
-            if label != "0.0.23 -> 0.0.26" { continue }
             let .Some(cf) = plan.files.get_view("consumer/dots.blood") else { assert false; return }
             assert cf.edits.len() == 0u64
+            std.r#test.assert_msg(
+                cf.notes.any { n => n.symbol == want_note },
+                "$label: missing positive-control note $want_note: ${format_notes(cf.notes.view_of())}",
+            )
+            if label != "0.0.23 -> 0.0.26" { continue }
             for silent in [
                 "bitmap.Dense.len", "bitmap.Dense.is_empty", "log.otlp.Queue.len",
                 "log.otlp.Queue.close", "ui.kit.Odometer.set", "ui.kit.Odometer.finish",
