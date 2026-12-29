@@ -612,16 +612,42 @@ test "generic borrow hints cover move callbacks, rvalues, destructured bindings,
         let pb_t = compile_probe_closed("${hdr}${feed}${tc}", ".run")?
         assert pb_t.verdict == "cannot_mutate_immutable_borrow"
         let t_diags = pd_reject_all(pb_t.cfg, pb_t.env, pb_t.callees)?
-        assert t_diags.len() > 0
-        let got = pd_tag_num(t_diags[0].args, "storable_param")
+        let got: Option<u64> = if t_diags.len() > 0 {
+            pd_tag_num(t_diags[0].args, "storable_param")
+        } else { .None }
         let got_s = match got { .Some(n) => "${n}", .None => "none" }
         std.r#test.assert_msg(
-            got == .Some(1u64), "got=${got_s} len=${t_diags.len()} src=${tc}",
+            t_diags.len() == 1 && got == .Some(1u64),
+            "got=${got_s} len=${t_diags.len()} src=${tc}",
         )
-        assert t_diags.all({ d => pd_tag_num(d.args, "storable_param") == .Some(1u64) })
         let fixed = tc.replace(", B>", ", B: std.Storable>")
         assert compile_probe_closed("${hdr}${feed}${fixed}", ".run")?.verdict == "accepted"
     }
+    // Writing only the owned `A: std.Storable` half is accepted even when sibling `B` is
+    // unbounded, while writing the unbounded `B` half or a read parameter `x: A` stays refused.
+    let ok_half: Vec<str> = [
+        "${th}(A, B), f: (mut A) -> ()) { let (a, _b) = made(); f(mut a) }",
+        "${th}(A, B), f: (move A) -> ()) { let (a, _b) = made(); f(move a) }",
+        "${th}(B, A), f: (mut A) -> ()) { let (_b, a) = made(); feed<A>(mut a, f) }",
+    ]
+    for hc in ok_half {
+        let pb_h = compile_probe_closed("${hdr}${feed}${hc}", ".run")?
+        std.r#test.assert_msg(pb_h.verdict == "accepted", "half=${pb_h.verdict} src=${hc}")
+    }
+    let bad_b = "${hdr}${th}(A, B), f: (mut B) -> ()) { let (_a, b) = made(); f(mut b) }"
+    let pb_bb = compile_probe_closed(bad_b, ".run")?
+    assert pb_bb.verdict == "cannot_mutate_immutable_borrow"
+    assert pd_tag_num(pd_reject(pb_bb.cfg, pb_bb.env, pb_bb.callees)?.args, "storable_param")
+        == .Some(1u64)
+    let bad_ro_p = "${hdr}fn run<A: std.Storable>(x: A, f: (mut A) -> ()) { f(mut x) }"
+    assert compile_probe_closed(bad_ro_p, ".run")?.verdict == "check:cannot_mutate_immutable_borrow"
+    let bad_ro_a = "${hdr}fn run<A: std.Storable>(xs: std.Vec<A>, f: (mut A) -> ()) { "
+    let bad_ro_b = "let x = std.buf_get<A>(xs.items, 0u64); f(mut x) }"
+    let pb_ra = compile_probe_closed("${bad_ro_a}${bad_ro_b}", ".run")?
+    assert pb_ra.verdict == "cannot_mutate_immutable_borrow"
+    let ra_diags = pd_reject_all(pb_ra.cfg, pb_ra.env, pb_ra.callees)?
+    assert ra_diags.len() > 0
+    assert !ra_diags.any({ d => pd_has_tag(d.args, "storable_param") })
 
     // Closure `Why.ReadOnlyGeneric` unmaps a non-identity local ordinal back to the enclosing
     // `LocalId` (uncaptured leading `pad` and `go` shift closure param `item` from 3 to 1 in
