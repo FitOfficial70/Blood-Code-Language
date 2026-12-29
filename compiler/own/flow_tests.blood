@@ -406,7 +406,7 @@ priv fn ft_ref_join(
     changed
 }
 
-/// Naive ascending-RPO whole-block `flow_step` reference matching `solve_flow`'s visit order
+/// Naive ascending-`mode_solve_order` whole-block `flow_step` reference matching `solve_flow`
 /// without reusing `FlowWorklist`, `FlowBlockPlan`, or `origin_word_pool` sharing.
 priv fn ft_ref_solve_fixpoint(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, mode: ModeResult, oracle: CalleeOracle) -> (LoanTable, FlowSlabs) fails { blood.Unsupported } {
     let loans = flow_loans(g, env, domains, mode, oracle)?
@@ -437,13 +437,15 @@ priv fn ft_ref_solve_fixpoint(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDo
         }
     }
     if n > 0 { let _ = ft_ref_join(g, domains, mut slabs, initial, g.entry, .None, true) }
-    let rpo_len = mode.rpo.order.len()
+    let order = mode_solve_order(mode)
+    let order_index = mode_solve_index(mode)
+    let rpo_len = order.len()
     let queued = Vec.filled(rpo_len, false)
     let reached = Vec.filled(rpo_len, false)
     if n > 0 {
         let entry_b = blood.Ordinal.index(g.entry)
-        if entry_b < mode.rpo.rpo_index.len() {
-            let entry_rpo = mode.rpo.rpo_index[entry_b].to_u64()
+        if entry_b < order_index.len() {
+            let entry_rpo = order_index[entry_b].to_u64()
             if entry_rpo < rpo_len {
                 queued[entry_rpo] = true
                 reached[entry_rpo] = true
@@ -462,13 +464,13 @@ priv fn ft_ref_solve_fixpoint(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDo
         }
         let .Some(rpo) = next_rpo else { break }
         queued[rpo] = false
-        let bid = mode.rpo.order[rpo]
+        let bid = order[rpo]
         let b = blood.Ordinal.index(bid)
         flow_load_cursor(mut cur, slabs, bid)
         for id in g.blocks.rows[b].ops { flow_step(g, domains, mode, oracle, loans, mut cur, id) }
         for s in mode.rpo.succs[b] {
             let si = blood.Ordinal.index(s)
-            let sr = mode.rpo.rpo_index[si].to_u64()
+            let sr = order_index[si].to_u64()
             if sr >= rpo_len { continue }
             let changed = ft_ref_join(
                 g, domains, mut slabs, cur, s, flow_edge_variant(g, domains, bid, s), !reached[sr],
@@ -490,7 +492,7 @@ priv fn ft_ref_solve_fixpoint(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDo
             for loan in closed { changed_parents.push(loan) }
             for loan in changed_parents {
                 for user in parent_users[blood.Ordinal.index(loan)] {
-                    let ur = mode.rpo.rpo_index[blood.Ordinal.index(user)].to_u64()
+                    let ur = order_index[blood.Ordinal.index(user)].to_u64()
                     if ur < rpo_len { queued[ur] = true }
                 }
             }
@@ -786,7 +788,7 @@ test "solve_flow matches RPO reference on mixed-authority Held diamonds and back
     let saw_item_use = false
     for li in 0..fi.loans.metas.len() {
         let lm = fi.loans.metas[li]
-        if lm.role is LoanRole.Use && lm.parents.len() == 2
+        if lm.role is LoanRole.Use && lm.parents.len() == 2 && lm.direct_parent is .None
             && !lm.parents.contains(ro_i) && !lm.parents.contains(rw_i)
             && own_bit(fi.loans.parent_words, li * wi, ro_ii)
             && own_bit(fi.loans.parent_words, li * wi, rw_ii) {
@@ -1047,7 +1049,7 @@ test "solve_flow matches RPO reference on leaf-only back-edge revisit of shared 
     let b2: blood.cfg.BlockId = blood.Ordinal.of(2u64)
     let b3: blood.cfg.BlockId = blood.Ordinal.of(3u64)
     let b4: blood.cfg.BlockId = blood.Ordinal.of(4u64)
-    // RPO is `b0, b4, b1, b3, b2`. `b4` fills unrelated `y` into `b2` and `b1` enters `b2` with `y`
+    // Solve order is `b0, b4, b1, b2, b3`. `b4` fills unrelated `y` into `b2`, `b1` enters with `y`
     // empty, so `b2` already starts with `y` = either (3) and will not re-run after `b1`. `b2`
     // clears `x` (`direct_parent = None`) and must wake `b1` across back-edge `b2 -> b1` solely
     // via `y`'s leaf bit (`x`'s origins do not grow), restoring `direct_parent == Some(entry)`.
@@ -1073,8 +1075,8 @@ test "solve_flow matches RPO reference on leaf-only back-edge revisit of shared 
     let d = build_body_domains_from(g, env, [], [])?
     let o = ft_empty_oracle()
     let m = build_mode_with(g, env, d, o)?
-    assert m.rpo.rpo_index[4] < m.rpo.rpo_index[1]
-    assert m.rpo.rpo_index[1] < m.rpo.rpo_index[2]
+    assert m.scc_index[4] < m.scc_index[1] && m.scc_index[1] < m.scc_index[2]
+    assert m.scc_index[2] < m.scc_index[3]
     ft_assert_flow_parity(g, env, d, m, o)?
     let got = solve_flow(g, env, d, m, o)?
     let .Some(entry_l) = got.loans.entry_param_loans[0] else { assert false }
@@ -1723,6 +1725,113 @@ fn id_mut_slice(mut xs: [u64]) -> [u64] { xs }
     let wm_sym = ft_verdict_with(defs, "${wr_hdr}; ${sym_arm}; ${wm_tail}")?
     let wm_asym = ft_verdict_with(defs, "${wr_hdr}; ${asym_arm}; ${wm_tail}")?
     assert wm_sym == imm && wm_asym == imm
+}
+
+priv fn ft_seq_loops_src(k: u64, nested: bool) -> str {
+    let body = "let r: [u64] = xs; let acc = 0u64; "
+    if nested { body.push("for _o in 0u64..n { ") }
+    for j in 0..k {
+        body.push("for _i${j} in 0u64..n { let v${j} = if c { r[0] } else { ${j}u64 }; ")
+        body.push("acc = acc + v${j} }; ")
+    }
+    if nested { body.push("}; ") }
+    body.push("acc")
+    "${STRICT_STD}fn seq(xs: [u64], n: u64, c: bool) -> u64 { ${body} }\n"
+}
+
+priv fn ft_count_origin_visits(
+    k: u64, nested: bool,
+) -> (u64, u64) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let src = ft_seq_loops_src(k, nested)
+    let pb = compile_probe_closed(src, ".seq")?
+    let g = pb.cfg
+    let d = build_body_domains_with(g, pb.env, pb.callees)?
+    let m = build_mode(g, pb.env, d)?
+    let o = build_callee_oracle(g, pb.env, mut d, pb.callees, Option<blood.FactsSig>.None, [])?
+    let rlen = m.rpo.order.len()
+    assert m.scc_order.len() == rlen && m.scc_index.len() == g.blocks.rows.len()
+    for pos in 0..rlen {
+        let bi = blood.Ordinal.index(m.scc_order[pos])
+        assert m.rpo.reached[bi] && m.scc_index[bi].to_u64() == pos
+    }
+    let loans = flow_loans(g, pb.env, d, m, o)?
+    let n = g.blocks.rows.len()
+    let nl = g.locals.rows.len()
+    let p = d.leaves.len()
+    let w = (loans.metas.len() + 63) / 64
+    assert w > 0
+    let layout = flow_leaf_layout(nl, p, d.has_element_take)
+    let fw = layout.total_words
+    let slabs = FlowSlabs {
+        num_blocks: n.to_u32(), num_locals: nl.to_u32(), num_leaves: p.to_u32(),
+        num_view_slots: d.view_slots.len().to_u32(), num_loans: loans.metas.len().to_u32(),
+        leaf_words_stride: fw.to_u32(), loan_words_stride: w.to_u32(),
+        has_element_take: d.has_element_take, block_leaves: Vec.filled(n * fw, 0u64),
+        block_origins: Vec.filled(n, Vec.new<SlotOrigin>()),
+        origin_word_pool: [], block_vacancies: [],
+    }
+    let cur = StateCursor {
+        discover: true, leaves: Vec.filled(fw, 0u64),
+        origins: origin_scratch_new(slabs.num_view_slots, w.to_u32()), vacancies: [],
+    }
+    let joined = Vec.filled(slabs.num_view_slots.to_u64(), std.u32.MAX)
+    let entry_b = blood.Ordinal.index(g.entry)
+    let sctx = FlowSolveCtx { g, env: pb.env, domains: d, mode: m, oracle: o }
+    flow_seed_entry_block(
+        sctx, loans, entry_b, layout.loc_words, fw, w, mut slabs, mut cur, mut joined,
+    )
+    let plan = flow_plan_build(
+        g, d, m, o, loans, n, layout.state_words, layout.loc_words, w, d.has_element_take,
+    )?
+    let octx = FlowOriginCtx {
+        g, domains: d, mode: m, oracle: o, n, entry_b,
+        state_w: layout.state_words, fw, w, has_elem: d.has_element_take,
+    }
+    let visits = flow_solve_origins_counted(octx, mut loans, plan, mut slabs, mut cur, mut joined)
+    (rlen, visits)
+}
+
+priv fn ft_mode_cycles(move terms: Vec<blood.cfg.Term>) -> ModeCycles {
+    let g = blood.cfg.Cfg {
+        entry: blood.Ordinal.of(0u64),
+        header: blood.cfg.FnHeader { param_count: 0u32, ret: blood.Ordinal.of(0u64) },
+    }
+    for term in move terms {
+        g.blocks.append(blood.cfg.Block { ops: [], term, loop_head: .None })
+    }
+    mode_cyclic(mode_graph(g))
+}
+
+test "flow_solve_origins visits stay linear across sequential and nested-sequential loops" {
+    let (b16, v16) = ft_count_origin_visits(16u64, false)?
+    let (b32, v32) = ft_count_origin_visits(32u64, false)?
+    assert v16 <= b16 * 3u64 && v32 <= b32 * 3u64 && v32 <= v16 * 3u64
+    let (nb16, nv16) = ft_count_origin_visits(16u64, true)?
+    let (nb32, nv32) = ft_count_origin_visits(32u64, true)?
+    assert nv16 <= nb16 * 4u64 && nv32 <= nb32 * 4u64 && nv32 <= nv16 * 3u64
+    ft_assert_probe_parity(ft_seq_loops_src(6u64, true), ".seq")?
+
+    // `mode_cyclic` stays unallocated on acyclic graphs, and keeps entry-block cycles and
+    // irreducible 2-entry loops contiguous before their exits.
+    let b0: blood.cfg.BlockId = blood.Ordinal.of(0u64)
+    let b1: blood.cfg.BlockId = blood.Ordinal.of(1u64)
+    let b2: blood.cfg.BlockId = blood.Ordinal.of(2u64)
+    let b3: blood.cfg.BlockId = blood.Ordinal.of(3u64)
+    let t0: blood.cfg.TempId = blood.Ordinal.of(0u64)
+    let ac = ft_mode_cycles([
+        .Branch { cond: t0, yes: b1, no: b2 }, .Goto { to: b3 },
+        .Goto { to: b3 }, .Return { value: t0 },
+    ])
+    assert ac.scc_order.len() == 0 && ac.scc_index.len() == 0
+    let ec = ft_mode_cycles([
+        .Branch { cond: t0, yes: b1, no: b2 }, .Goto { to: b0 }, .Return { value: t0 },
+    ])
+    assert ec.scc_order == [b0, b1, b2] && ec.cyclic[0] && ec.cyclic[1] && !ec.cyclic[2]
+    let ir = ft_mode_cycles([
+        .Branch { cond: t0, yes: b1, no: b2 }, .Branch { cond: t0, yes: b2, no: b3 },
+        .Goto { to: b1 }, .Return { value: t0 },
+    ])
+    assert ir.scc_order == [b0, b1, b2, b3] && ir.scc_index[2] < ir.scc_index[3]
 }
 
 test "flow_resolve_frame_paths deduplicates in first-seen order across multi-word paths and parent_words" {

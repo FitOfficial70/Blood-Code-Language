@@ -46,62 +46,155 @@ priv fn mode_graph(g: blood.cfg.Cfg) -> RpoCfg {
     RpoCfg { order, rpo_index, reached, preds, succs, op_block, use_consumer: g.use_consumers() }
 }
 
-/// Cyclic-block flags and dense 1-based ids for terminal (sink) cyclic SCCs.
+/// Maximum loop-nest depth refined by `mode_scc_emit`; deeper components keep plain RPO so
+/// degenerate irreducible graphs stay bounded in time and recursion depth.
+priv const MODE_SCC_MAX_DEPTH: u32 = 16u32
+
+/// Cyclic-block flags, dense 1-based ids for terminal (sink) cyclic SCCs, and the optional
+/// loop-contiguous solve order (empty when no multi-block SCC exists).
 priv struct ModeCycles {
     priv cyclic: Vec<bool>
     priv sink_scc: Vec<u32>
+    priv scc_order: Vec<blood.cfg.BlockId>
+    priv scc_index: Vec<u32>
+}
+
+/// Reusable Kosaraju scratch buffers shared by `mode_cyclic` and `mode_scc_emit`.
+priv struct ModeSccScratch {
+    priv scc: Vec<u32>
+    priv next_scc: u32
+    priv stack: Vec<blood.cfg.BlockId>
+    priv members: Vec<u64>
+}
+
+/// Block visit order for forward fixpoints: `mode.scc_order` when a multi-block SCC exists, else
+/// `mode.rpo.order`.
+@inline
+priv fn mode_solve_order(mode: ModeResult) -> [blood.cfg.BlockId] {
+    if mode.scc_order.len() > 0 { mode.scc_order.view_of() } else { mode.rpo.order.view_of() }
+}
+
+/// Inverse of `mode_solve_order`, indexed by `BlockId` (`std.u32.MAX` when unreachable).
+@inline
+priv fn mode_solve_index(mode: ModeResult) -> [u32] {
+    if mode.scc_index.len() > 0 { mode.scc_index.view_of() } else { mode.rpo.rpo_index.view_of() }
+}
+
+/// Collects the SCC of `root` inside the subgraph tagged `group_tag` (`0` = all unvisited
+/// reachable blocks) by walking `rpo.preds`, tagging each member `id` with `root` at `members[0]`.
+/// Returns whether `root` is a predecessor of any member (true iff the SCC is cyclic, including a
+/// singleton self-loop).
+priv fn mode_scc_collect(
+    rpo: RpoCfg, root: blood.cfg.BlockId, group_tag: u32, id: u32, mut sc: ModeSccScratch,
+) -> bool {
+    let root_cyclic = false
+    sc.scc[blood.Ordinal.index(root)] = id
+    sc.members.clear()
+    sc.stack.push(root)
+    loop {
+        let b = sc.stack.pop() ?? break
+        let bi = blood.Ordinal.index(b)
+        sc.members.push(bi)
+        for p in rpo.preds[bi] {
+            let pi = blood.Ordinal.index(p)
+            if p == root { root_cyclic = true }
+            if (group_tag == 0u32 && !rpo.reached[pi]) || sc.scc[pi] != group_tag { continue }
+            sc.scc[pi] = id
+            sc.stack.push(p)
+        }
+    }
+    root_cyclic
+}
+
+/// Emits `root` followed by `sc.members[1..]` of SCC `id` in loop-contiguous weak topological
+/// order, recursively partitioning `C \ {root}` up to `MODE_SCC_MAX_DEPTH`. Because each removed
+/// ancestor header had the largest DFS finish time in its SCC, it was discovered first and stayed
+/// gray while its component ran; `rpo.order`'s relative finish times therefore still topologically
+/// order the sub-SCCs of `C \ {root}` for Kosaraju's transpose walk, even on irreducible CFGs.
+priv fn mode_scc_emit(
+    rpo: RpoCfg, root: blood.cfg.BlockId, id: u32, depth: u32,
+    mut sc: ModeSccScratch, mut out: Vec<blood.cfg.BlockId>,
+) {
+    out.push(root)
+    if sc.members.len() <= 1 { return }
+    // `std.u32.MAX` removes `root` from `id` while keeping it distinct from `0` (unvisited).
+    sc.scc[blood.Ordinal.index(root)] = std.u32.MAX
+    let sub: Vec<u32> = Vec.with_capacity(sc.members.len() - 1)
+    for k in 1..sc.members.len() { sub.push(rpo.rpo_index[sc.members[k]]) }
+    sub.sort()
+    let tag_cap = std.u32.MAX / 2u32
+    if depth >= MODE_SCC_MAX_DEPTH || sub.len() <= 1 || sc.next_scc >= tag_cap {
+        for r_idx in sub { out.push(rpo.order[r_idx.to_u64()]) }
+        return
+    }
+    for r_idx in sub {
+        let sroot = rpo.order[r_idx.to_u64()]
+        if sc.scc[blood.Ordinal.index(sroot)] != id { continue }
+        if sc.next_scc >= tag_cap {
+            out.push(sroot)
+            continue
+        }
+        sc.next_scc += 1u32
+        let sid = sc.next_scc
+        let _ = mode_scc_collect(rpo, sroot, id, sid, mut sc)
+        mode_scc_emit(rpo, sroot, sid, depth + 1u32, mut sc, mut out)
+    }
 }
 
 /// The graph is already in reverse postorder. Walking its transpose in that
 /// order visits one strongly connected component at a time (Kosaraju).
-/// A loop's exit can precede its latch in RPO without belonging to the loop.
-/// `sink_scc` stays empty unless a cyclic SCC has no edge leaving it.
+/// A loop's exit can precede its latch in RPO without belonging to the loop,
+/// so `scc_order` groups each multi-block SCC (and nested sub-SCCs) before its
+/// exits. `sink_scc` stays empty unless a cyclic SCC has no edge leaving it;
+/// `scc_order` and `scc_index` stay empty when no multi-block SCC exists.
 priv fn mode_cyclic(rpo: RpoCfg) -> ModeCycles {
     let n = rpo.reached.len()
     let cyclic = Vec.filled(n, false)
-    let scc = Vec.filled(n, 0u32)
     let sink_scc: Vec<u32> = []
-    let stack: Vec<blood.cfg.BlockId> = []
-    let members: Vec<u64> = []
-    let next_scc = 0u32
+    let sc = ModeSccScratch { scc: Vec.filled(n, 0u32), next_scc: 0u32, stack: [], members: [] }
     let next_sink = 0u32
-    for root in rpo.order {
+    let has_multi = false
+    let scc_order: Vec<blood.cfg.BlockId> = []
+    for pos in 0..rpo.order.len() {
+        let root = rpo.order[pos]
         let ri = blood.Ordinal.index(root)
-        if scc[ri] != 0u32 { continue }
-        next_scc += 1u32
-        let id = next_scc
-        scc[ri] = id
-        members.clear()
-        stack.push(root)
-        loop {
-            let b = stack.pop() ?? break
-            let bi = blood.Ordinal.index(b)
-            members.push(bi)
-            for p in rpo.preds[bi] {
-                let pi = blood.Ordinal.index(p)
-                // An edge back to the root also covers a singleton self-loop.
-                if p == root { cyclic[ri] = true }
-                if !rpo.reached[pi] || scc[pi] != 0u32 { continue }
-                scc[pi] = id
-                cyclic[pi] = true
-                stack.push(p)
+        if sc.scc[ri] != 0u32 { continue }
+        sc.next_scc += 1u32
+        let id = sc.next_scc
+        if mode_scc_collect(rpo, root, 0u32, id, mut sc) { cyclic[ri] = true }
+        for k in 1..sc.members.len() { cyclic[sc.members[k]] = true }
+        if cyclic[ri] {
+            let is_sink = true
+            for m in sc.members {
+                for s in rpo.succs[m] {
+                    if sc.scc[blood.Ordinal.index(s)] != id {
+                        is_sink = false
+                        break
+                    }
+                }
+                if !is_sink { break }
+            }
+            if is_sink {
+                if sink_scc.len() == 0 { sink_scc = Vec.filled(n, 0u32) }
+                next_sink += 1u32
+                for m in sc.members { sink_scc[m] = next_sink }
             }
         }
-        if !cyclic[ri] { continue }
-        let is_sink = true
-        for m in members {
-            for s in rpo.succs[m] {
-                if scc[blood.Ordinal.index(s)] != id { is_sink = false; break }
-            }
-            if !is_sink { break }
+        if sc.members.len() > 1 && !has_multi {
+            has_multi = true
+            scc_order = Vec.with_capacity(rpo.order.len())
+            for k in 0..pos { scc_order.push(rpo.order[k]) }
         }
-        if is_sink {
-            if sink_scc.len() == 0 { sink_scc = Vec.filled(n, 0u32) }
-            next_sink += 1u32
-            for m in members { sink_scc[m] = next_sink }
+        if has_multi {
+            mode_scc_emit(rpo, root, id, 0u32, mut sc, mut scc_order)
         }
     }
-    ModeCycles { cyclic, sink_scc }
+    let scc_index: Vec<u32> = if has_multi {
+        let idx = Vec.filled(n, std.u32.MAX)
+        for k in 0..scc_order.len() { idx[blood.Ordinal.index(scc_order[k])] = k.to_u32() }
+        idx
+    } else { [] }
+    ModeCycles { cyclic, sink_scc, scc_order, scc_index }
 }
 
 priv fn block_with(src: blood.cfg.Block, move ops: Vec<blood.cfg.OpId>, move term: blood.cfg.Term, move edge_args: Vec<blood.cfg.EdgeArgs>) -> blood.cfg.Block {

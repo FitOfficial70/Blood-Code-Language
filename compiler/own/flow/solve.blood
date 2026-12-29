@@ -1067,14 +1067,13 @@ priv fn flow_tl_mark_outgoing(
 priv fn flow_tl_wake(
     mut tl: TempLenderCross, d: BodyDomains, loans: LoanTable,
     changed: Vec<blood.cfg.LoanId>, self_bid: blood.cfg.BlockId, w: u64,
-    rpo: RpoCfg, mut wl: FlowWorklist,
+    order_index: [u32], order_len: u64, mut wl: FlowWorklist,
 ) {
     if !tl.has_wake { return }
     tl.has_wake = false
     if tl.waiting.len() > 0 {
         let n_loans = loans.metas.len()
         let n_temps = tl.temp_cand.len()
-        let rpo_len = rpo.order.len()
         for k in 0..w { tl.prev_cand[k] = 0u64 }
         for loan in changed {
             let li = blood.Ordinal.index(loan)
@@ -1099,8 +1098,8 @@ priv fn flow_tl_wake(
                         let ui = blood.Ordinal.index(wb)
                         let _ = tl.waiting.remove((ci << 32) | ui)
                         if wb != self_bid {
-                            let ur = rpo.rpo_index[ui].to_u64()
-                            if ur < rpo_len { flow_wl_push(mut wl, ur) }
+                            let ur = order_index[ui].to_u64()
+                            if ur < order_len { flow_wl_push(mut wl, ur) }
                         }
                     }
                 }
@@ -1142,13 +1141,16 @@ priv fn flow_tl_finish(mut tl: TempLenderCross, sc: OriginScratch, bid: blood.cf
     tl.parent_steps = 0
 }
 
-/// Ascending-RPO fixpoint folding precompiled leaf gen/kill alongside origins and vacancies via
-/// `FlowWorklist`. On acyclic joins, every predecessor merges before the join block runs, so
-/// nonmonotone transfers (`flow_sigma` `Held`, empty-slot ancestor fallbacks) see the full joined
-/// entry state instead of leaking partial-branch results from shorter arms; `direct_parent` stays
-/// deterministic (last RPO visit of a loan's site, used only for diagnostics and `Loan.parent`).
-/// All slab joins and `parent_words` are monotone, and every `parent_words`/`parents` read during
-/// `flow_step` registers in `parent_reads`, so the loop terminates at a valid post-fixpoint.
+/// Loop-contiguous weak-topological-order (`mode_solve_order`) fixpoint folding precompiled leaf
+/// gen/kill alongside origins and vacancies via `FlowWorklist`. Each multi-block SCC (and nested
+/// sub-SCC up to `MODE_SCC_MAX_DEPTH`) settles before its exit runs, avoiding quadratic replay
+/// across sequential loops where `Branch.yes` is the body and `Branch.no` is the exit; on acyclic
+/// joins, every predecessor merges before the join block runs, so nonmonotone transfers
+/// (`flow_sigma` `Held`, empty-slot ancestor fallbacks) see the full joined entry state instead of
+/// leaking partial-branch results from shorter arms. `direct_parent` stays deterministic (last
+/// visit of a loan's site, used only for diagnostics and `Loan.parent`). All slab joins and
+/// `parent_words` are monotone, and every `parent_words`/`parents` read during `flow_step`
+/// registers in `parent_reads`, so the loop terminates at a valid post-fixpoint.
 priv fn flow_solve_origins(
     ctx: FlowOriginCtx,
     mut loans: LoanTable,
@@ -1157,20 +1159,34 @@ priv fn flow_solve_origins(
     mut cur: StateCursor,
     mut joined: Vec<u32>,
 ) {
+    let _ = flow_solve_origins_counted(ctx, mut loans, plan, mut slabs, mut cur, mut joined)
+}
+
+/// Body of `flow_solve_origins`, returning the total number of popped block visits for tests.
+priv fn flow_solve_origins_counted(
+    ctx: FlowOriginCtx,
+    mut loans: LoanTable,
+    plan: FlowBlockPlan,
+    mut slabs: FlowSlabs,
+    mut cur: StateCursor,
+    mut joined: Vec<u32>,
+) -> u64 {
     let n = ctx.n
     let entry_b = ctx.entry_b
-    let rpo_len = ctx.mode.rpo.order.len()
-    if entry_b >= ctx.mode.rpo.rpo_index.len() { return }
-    let entry_rpo = ctx.mode.rpo.rpo_index[entry_b].to_u64()
-    if entry_rpo >= rpo_len { return }
+    let order = mode_solve_order(ctx.mode)
+    let order_index = mode_solve_index(ctx.mode)
+    let order_len = order.len()
+    let entry_pos = order_index[entry_b].to_u64()
+    if entry_pos >= order_len { return 0u64 }
     let state_w = ctx.state_w
     let fw = ctx.fw
     let w = ctx.w
     let has_elem = ctx.has_elem
-    let wl = flow_wl_new(rpo_len)
-    let reached = flow_wl_new(rpo_len)
-    let _ = flow_bits_mark(mut reached, entry_rpo)
-    flow_wl_push(mut wl, entry_rpo)
+    let wl = flow_wl_new(order_len)
+    let reached = flow_wl_new(order_len)
+    let _ = flow_bits_mark(mut reached, entry_pos)
+    flow_wl_push(mut wl, entry_pos)
+    let visits: u64 = 0u64
     let parent_users: Vec<Vec<blood.cfg.BlockId>> = if w > 0 { Vec.filled(loans.metas.len(), Vec.new<blood.cfg.BlockId>()) } else { [] }
     let changed_parents: Vec<blood.cfg.LoanId> = []
     let has_leaf_narrow = state_w > 0 && plan.narrow_leaf_kill.len() > 0
@@ -1185,7 +1201,8 @@ priv fn flow_solve_origins(
     if w > 0 { orig_dirty[entry_b] = true }
     let out_rows: Vec<OriginOutRow> = []
     while flow_wl_pop(mut wl) is .Some(rpo) {
-        let bid = ctx.mode.rpo.order[rpo]
+        visits += 1u64
+        let bid = order[rpo]
         let b = blood.Ordinal.index(bid)
         let b_orig_dirty = if w > 0 {
             let dirty = orig_dirty[b]
@@ -1203,8 +1220,8 @@ priv fn flow_solve_origins(
             for k in 0..succs_len {
                 let s = ctx.mode.rpo.succs[b][k]
                 let si = blood.Ordinal.index(s)
-                let sr = ctx.mode.rpo.rpo_index[si].to_u64()
-                if sr >= rpo_len { continue }
+                let sr = order_index[si].to_u64()
+                if sr >= order_len { continue }
                 let sbase = si * fw
                 let changed = flow_join_state_leaves(plan, has_leaf_narrow, e_lo + k, state_w, cur.leaves, mut slabs.block_leaves, sbase)
                 if si == b {
@@ -1214,7 +1231,7 @@ priv fn flow_solve_origins(
                 let is_new = flow_bits_mark(mut reached, sr)
                 // A pass-through block with unchanged entry origins already joined them into every
                 // reached successor on an earlier visit; skip the redundant copy on leaf-only
-                // wakeups while keeping RPO wakeups and vacancy propagation intact.
+                // wakeups while keeping `mode_solve_order` wakeups and vacancy propagation intact.
                 if w > 0 {
                     if b_orig_dirty || is_new {
                         let nso = flow_narrow_slot_off(plan, has_slot_narrow, e_lo + k)
@@ -1261,7 +1278,7 @@ priv fn flow_solve_origins(
         }
         // Apply parent edges discovered in this block before `flow_tl_mark_outgoing` so a
         // `SplitHalf` or `handed_out` loan minted here already exposes its `Mut` temporary-lender
-        // parents; `FlowWorklist` orders both `succs` and `parent_users` wakeups by ascending RPO.
+        // parents; `FlowWorklist` orders `succs` and `parent_users` wakeups by `mode_solve_order`.
         changed_parents.truncate(0)
         if w > 0 {
             if cur.parent_reads.len() > 0 {
@@ -1296,8 +1313,8 @@ priv fn flow_solve_origins(
         for k in 0..succs_len {
             let s = ctx.mode.rpo.succs[b][k]
             let si = blood.Ordinal.index(s)
-            let sr = ctx.mode.rpo.rpo_index[si].to_u64()
-            if sr >= rpo_len { continue }
+            let sr = order_index[si].to_u64()
+            if sr >= order_len { continue }
             let is_new = flow_bits_mark(mut reached, sr)
             let sbase = si * fw
             let changed = flow_join_state_leaves(plan, has_leaf_narrow, e_lo + k, state_w, cur.leaves, mut slabs.block_leaves, sbase)
@@ -1323,14 +1340,15 @@ priv fn flow_solve_origins(
         if changed_parents.len() > 0 {
             for loan in changed_parents {
                 for user in parent_users[blood.Ordinal.index(loan)] {
-                    let ur = ctx.mode.rpo.rpo_index[blood.Ordinal.index(user)].to_u64()
-                    if ur < rpo_len { flow_wl_push(mut wl, ur) }
+                    let ur = order_index[blood.Ordinal.index(user)].to_u64()
+                    if ur < order_len { flow_wl_push(mut wl, ur) }
                 }
             }
         }
         if has_tl && tl.has_wake {
             flow_tl_wake(
-                mut tl, ctx.domains, loans, changed_parents, bid, w, ctx.mode.rpo, mut wl,
+                mut tl, ctx.domains, loans, changed_parents, bid, w,
+                order_index, order_len, mut wl,
             )
         }
         if tl_used { flow_tl_finish(mut tl, cur.origins, bid, w) }
@@ -1343,4 +1361,5 @@ priv fn flow_solve_origins(
             origin_pool_compact(mut slabs, w, mut pool)
         }
     }
+    visits
 }

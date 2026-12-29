@@ -260,7 +260,8 @@ test "temporary mut lender waiters stay linear in unpromoted candidates and wake
     let ch1: Vec<blood.cfg.LoanId> = [blood.Ordinal.of(mid_li)]
     flow_tl_sync_parents(mut tl, loans, ch1, w)
     assert own_bit(tl.reaches_cand, 0, mid_li)
-    flow_tl_wake(mut tl, cb.domains, loans, ch1, b1, w, cb.mode.rpo, mut wl)
+    let ord_idx = cb.mode.rpo.rpo_index.view_of()
+    flow_tl_wake(mut tl, cb.domains, loans, ch1, b1, w, ord_idx, rpo_len, mut wl)
     assert flow_wl_pop(mut wl) is .None && tl.waiting.len() == 1
     // 2. Observed `seen_li` gains `mid_li` (already reaching `cand_li`): wakes `b0` and drains.
     let mid_bits = flow_single(blood.Ordinal.of(mid_li), w)
@@ -270,7 +271,7 @@ test "temporary mut lender waiters stay linear in unpromoted candidates and wake
     for l in closed { ch2.push(l) }
     flow_tl_sync_parents(mut tl, loans, ch2, w)
     assert own_bit(tl.reaches_cand, 0, seen_li)
-    flow_tl_wake(mut tl, cb.domains, loans, ch2, b1, w, cb.mode.rpo, mut wl)
+    flow_tl_wake(mut tl, cb.domains, loans, ch2, b1, w, ord_idx, rpo_len, mut wl)
     assert flow_wl_pop(mut wl) == .Some(b0_rpo) && flow_wl_pop(mut wl) is .None
     assert tl.waiting.len() == 0 && tl.waiters[0].len() == 0
 
