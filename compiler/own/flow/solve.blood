@@ -1142,8 +1142,8 @@ priv fn flow_tl_finish(mut tl: TempLenderCross, sc: OriginScratch, bid: blood.cf
 }
 
 /// Loop-contiguous weak-topological-order (`mode_solve_order`) fixpoint folding precompiled leaf
-/// gen/kill alongside origins and vacancies via `FlowWorklist`. Each multi-block SCC (and nested
-/// sub-SCC up to `MODE_SCC_MAX_DEPTH`) settles before its exit runs, avoiding quadratic replay
+/// gen/kill alongside origins and vacancies via `FlowWorklist`. Each loop (at any nesting depth
+/// on reducible CFGs) settles before its exit runs, avoiding quadratic replay
 /// across sequential loops where `Branch.yes` is the body and `Branch.no` is the exit; on acyclic
 /// joins, every predecessor merges before the join block runs, so nonmonotone transfers
 /// (`flow_sigma` `Held`, empty-slot ancestor fallbacks) see the full joined entry state instead of

@@ -1727,22 +1727,24 @@ fn id_mut_slice(mut xs: [u64]) -> [u64] { xs }
     assert wm_sym == imm && wm_asym == imm
 }
 
-priv fn ft_seq_loops_src(k: u64, nested: bool) -> str {
-    let body = "let r: [u64] = xs; let acc = 0u64; "
-    if nested { body.push("for _o in 0u64..n { ") }
+priv fn ft_seq_loops_src(k: u64, depth: u64) -> str {
+    let body = "let acc = 0u64; "
+    for j in 0..k { body.push("let q${j}: [u64] = a; ") }
+    for d in 0..depth { body.push("for _o${d} in 0u64..n { ") }
     for j in 0..k {
-        body.push("for _i${j} in 0u64..n { let v${j} = if c { r[0] } else { ${j}u64 }; ")
-        body.push("acc = acc + v${j} }; ")
+        body.push("for _i${j} in 0u64..n { if c { q${j} = b }; ")
+        body.push("let v${j} = if c { q${j}[0] } else { ${j}u64 }; acc = acc + v${j} }; ")
     }
-    if nested { body.push("}; ") }
+    for _ in 0..depth { body.push("}; ") }
+    for j in 0..k { body.push("acc = acc + q${j}[0]; ") }
     body.push("acc")
-    "${STRICT_STD}fn seq(xs: [u64], n: u64, c: bool) -> u64 { ${body} }\n"
+    "${STRICT_STD}fn seq(a: [u64], b: [u64], n: u64, c: bool) -> u64 { ${body} }\n"
 }
 
 priv fn ft_count_origin_visits(
-    k: u64, nested: bool,
+    k: u64, depth: u64,
 ) -> (u64, u64) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
-    let src = ft_seq_loops_src(k, nested)
+    let src = ft_seq_loops_src(k, depth)
     let pb = compile_probe_closed(src, ".seq")?
     let g = pb.cfg
     let d = build_body_domains_with(g, pb.env, pb.callees)?
@@ -1803,13 +1805,18 @@ priv fn ft_mode_cycles(move terms: Vec<blood.cfg.Term>) -> ModeCycles {
 }
 
 test "flow_solve_origins visits stay linear across sequential and nested-sequential loops" {
-    let (b16, v16) = ft_count_origin_visits(16u64, false)?
-    let (b32, v32) = ft_count_origin_visits(32u64, false)?
+    let (b16, v16) = ft_count_origin_visits(16u64, 0u64)?
+    let (b32, v32) = ft_count_origin_visits(32u64, 0u64)?
     assert v16 <= b16 * 3u64 && v32 <= b32 * 3u64 && v32 <= v16 * 3u64
-    let (nb16, nv16) = ft_count_origin_visits(16u64, true)?
-    let (nb32, nv32) = ft_count_origin_visits(32u64, true)?
+    let (nb16, nv16) = ft_count_origin_visits(16u64, 1u64)?
+    let (nb32, nv32) = ft_count_origin_visits(32u64, 1u64)?
     assert nv16 <= nb16 * 4u64 && nv32 <= nb32 * 4u64 && nv32 <= nv16 * 3u64
-    ft_assert_probe_parity(ft_seq_loops_src(6u64, true), ".seq")?
+    // Deeply nested (18 enclosing loops): each inner loop still settles before the next, so
+    // doubling `k` scales linearly rather than quadratically.
+    let (db16, dv16) = ft_count_origin_visits(16u64, 18u64)?
+    let (db32, dv32) = ft_count_origin_visits(32u64, 18u64)?
+    assert dv16 <= db16 * 4u64 && dv32 <= db32 * 4u64 && dv32 <= dv16 * 3u64
+    ft_assert_probe_parity(ft_seq_loops_src(6u64, 1u64), ".seq")?
 
     // `mode_cyclic` stays unallocated on acyclic graphs, and keeps entry-block cycles and
     // irreducible 2-entry loops contiguous before their exits.
