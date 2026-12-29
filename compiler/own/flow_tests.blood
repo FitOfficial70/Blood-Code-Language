@@ -1839,6 +1839,59 @@ test "flow_solve_origins visits stay linear across sequential and nested-sequent
         .Goto { to: b1 }, .Return { value: t0 },
     ])
     assert ir.scc_order == [b0, b1, b2, b3] && ir.scc_index[2] < ir.scc_index[3]
+
+    // `k` chained 5-block SCCs (H->(B,next), B->(U,P), U->(V,H), V->U, P->V) paired with a
+    // sibling irreducible gadget R->(S0,T1) visited first in DFS (so processed first in reverse
+    // RPO) plus one trailing unreachable block. `m = 2` drains `extra` forwarding within budget
+    // (placing P before U); `m = 32` exhausts `4 * E + 64` and relies on stable SCC regrouping
+    // (keeping each 5-block SCC contiguous and before its successor, with P after V).
+    for (k, m, p_before_u) in [(2u64, 2u64, true), (4u64, 32u64, false)] {
+        let exit = 1u64 + 5u64 * k
+        let r = exit + 1u64
+        let s0 = r + 1u64
+        let t1 = s0 + m + 1u64
+        let unreach = t1 + m
+        let bid: fn(u64) -> blood.cfg.BlockId = { i => blood.Ordinal.of(i) }
+        let terms: Vec<blood.cfg.Term> = Vec.filled(unreach + 1u64, .Return { value: t0 })
+        terms[0] = .Branch { cond: t0, yes: bid(r), no: bid(1u64) }
+        for i in 0u64..k {
+            let h = 1u64 + 5u64 * i
+            let next = if i + 1u64 < k { h + 5u64 } else { exit }
+            terms[h] = .Branch { cond: t0, yes: bid(h + 1u64), no: bid(next) }
+            terms[h + 1u64] = .Branch { cond: t0, yes: bid(h + 2u64), no: bid(h + 4u64) }
+            terms[h + 2u64] = .Branch { cond: t0, yes: bid(h + 3u64), no: bid(h) }
+            terms[h + 3u64] = .Goto { to: bid(h + 2u64) }
+            terms[h + 4u64] = .Goto { to: bid(h + 3u64) }
+        }
+        terms[r] = .Branch { cond: t0, yes: bid(s0), no: bid(t1) }
+        terms[s0] = .Branch { cond: t0, yes: bid(s0 + 1u64), no: bid(exit) }
+        for j in 1u64..m {
+            terms[s0 + j] = .Branch { cond: t0, yes: bid(s0 + j + 1u64), no: bid(s0 + j - 1u64) }
+        }
+        terms[s0 + m] = .Goto { to: bid(s0 + m - 1u64) }
+        for j in 0u64..m {
+            terms[t1 + j] = if j + 1u64 < m {
+                .Branch { cond: t0, yes: bid(s0 + m), no: bid(t1 + j + 1u64) }
+            } else { .Goto { to: bid(s0 + m) } }
+        }
+        let cy = ft_mode_cycles(move terms)
+        assert cy.scc_order.len() == unreach && cy.scc_order[0] == b0
+        assert cy.scc_index[unreach] == std.u32.MAX
+        for pos in 0u64..unreach {
+            assert cy.scc_index[blood.Ordinal.index(cy.scc_order[pos])].to_u64() == pos
+        }
+        for i in 0u64..k {
+            let h = 1u64 + 5u64 * i
+            let base = cy.scc_index[h].to_u64()
+            for d in 0u64..5u64 {
+                let p = cy.scc_index[h + d].to_u64()
+                assert p >= base && p < base + 5u64
+            }
+            assert (cy.scc_index[h + 4u64] < cy.scc_index[h + 2u64]) == p_before_u
+            let next = if i + 1u64 < k { h + 5u64 } else { exit }
+            assert base + 5u64 <= cy.scc_index[next].to_u64()
+        }
+    }
 }
 
 test "flow_resolve_frame_paths deduplicates in first-seen order across multi-word paths and parent_words" {
