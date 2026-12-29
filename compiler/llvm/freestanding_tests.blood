@@ -329,6 +329,7 @@ test "freestanding calloc skips memset only on zeroed page sources" {
 
 test "freestanding wasm32 allocator covers 8B header, TLSF bins, wilderness, fallback, realloc, and calloc" {
     let skip_reason = ""
+    let fail_in_ci = false
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
         let cc = ir_judge_cc()
         assert cc != ""
@@ -354,11 +355,20 @@ test "freestanding wasm32 allocator covers 8B header, TLSF bins, wilderness, fal
                 wasm_run_checked(js, ["$dir/judge.cjs", "$dir/uncap_o3.wasm", "$dir/uncap_o0.wasm", "$dir/cap_o3.wasm", "$dir/cap_o0.wasm"])?
             } else {
                 skip_reason = "no JS runtime (bun or node) available for wasm execution checks"
+                fail_in_ci = blood.drive_core.env_switch_on(blood.drive_core.env_text("CI"))
             }
         } else {
             skip_reason = "wasm-ld unavailable for freestanding allocator link and execution"
         }
     }
-    // Skip outside the provide block so TempDir's defer runs before std.test.skip exits.
-    if skip_reason != "" { std.test.skip(skip_reason) }
+    // Fail or skip outside the provide block so TempDir's defer runs first.
+    if skip_reason != "" {
+        if fail_in_ci {
+            provide { std.os.Libc } {
+                std.os.print("missing bun or node on PATH (CI enabled): $skip_reason\n")?
+            }
+            assert false
+        }
+        std.test.skip(skip_reason)
+    }
 }
