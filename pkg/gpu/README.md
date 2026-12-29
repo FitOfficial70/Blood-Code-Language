@@ -2,18 +2,19 @@
 
 Pure-Blood, zero-FFI core primitives designed for GPU hosts (such as `pkg/ui` and native or
 WebGPU backends; used in-repo by `pkg/ui/render_plan` and `pkg/ui`). `caps: []`, zero
-dependencies beyond `std`, zero `unsafe`, and every
+dependencies beyond `std`, zero raw-language escape hatches, and every
 post-construction hot path in the core modules (`layout`, `lease`, `ring`, `cache`, including
 `CacheKey.hash_bytes` and `CacheKey.hash_pair`) carries `@budget(max_heap_allocs: 0)`. The
 in-memory `Gpu.Sim` test layer allocates backing byte vectors and command records for simulation
 and does not rasterize render-pass attachment ops (`ClearColor` / `LoadOp` / `StoreOp`) or
 scan index-buffer contents / `base_vertex` values during `draw_indexed` (it validates index-buffer
-offset/range and vertex-buffer slot 0 presence). Each `provide { Gpu.Sim }` automatically mints a unique `SIM_ISSUER_TAG`-tagged issuer ID via
+offset/range, all required vertex-buffer slots, and per-instance bounds). Each `provide { Gpu.Sim }` automatically mints a unique `SIM_ISSUER_TAG`-tagged issuer ID via
 `std.sync.next_unique_id()`; passing a `move`-consumed handle into another scope traps instead
 of silently leaking it.
 
 Backend drivers (Metal, D3D12, Vulkan/wgpu, browser WebGPU) stay outside this package and own the
-hardware last mile.
+hardware last mile. They report limits through `DeviceCapabilities` and adapt native surfaces,
+external-memory sharing, and ray tracing through the `extensions.blood` services.
 
 ## Modules
 
@@ -23,9 +24,12 @@ hardware last mile.
 | `lease.blood` | Exact-fence, generational `LeaseTracker` (`ResourceId`, `Fence`) stamped with a caller-supplied tracker `epoch`, separating slot reuse from deferred release under out-of-order completion. |
 | `ring.blood` | `FrameRing`: N-slot per-frame bump allocator tracking unique busy fences and idle-only growth, decoupled from GPU buffer pointers. |
 | `cache.blood` | `CacheKey` (streaming domain-separated 128-bit BLAKE3), bounded `LruIndex` with optional byte budget, and 48-byte `CacheHeader` binary-cache envelope. |
-| `handles.blood` | Linear handles (`Buffer`, `Texture`, `Shader`, `Pipeline`, `ComputePipeline`, `BindGroup`, `BindGroupBuilder`, `Encoder`, `ComputePass`, `RenderPass`, `CommandBuffer`), usage masks, descriptors, and `Error`. |
-| `service.blood` | Capability-safe `service Gpu` contract with typestate encoder/pass transitions and explicit `Fence` submission. |
-| `sim/sim.blood` (with `sim/{ops,state}.blood`) | Sealed multi-service `Gpu.Sim` layer (`provide { Gpu.Sim }` supplies both `Gpu` and `SimGpuTape`) with automatic `SIM_ISSUER_TAG`-tagged issuer IDs, fault injection, deferred fences, device loss, and canonical `SimOp` tracing. |
+| `handles.blood` | Linear handles (`Buffer`, `Texture`, `TextureView`, `Shader`, `Pipeline`, `ComputePipeline`, `BindGroup`, `BindGroupBuilder`, `Encoder`, `ComputePass`, `RenderPass`, `RenderPassBuilder`, `CommandBuffer`, `Sampler`, `QuerySet`, `Surface`), usage masks (including `TEX_TRANSIENT`), `TextureDesc.mip_extent`, descriptors, and `Error`. |
+| `descriptors.blood` | Copyable pipeline, sampler, depth/stencil (with depth bias), blend, vertex-layout, viewport, barrier, query, and device-capability descriptors with pull-only validation, explicit indirect-argument layouts, `TextureRegion` / `TextureViewDesc` validation, `BindingSlotMode`, and depth-only pipeline validation. |
+| `bridge.blood` | Raw-handle bridge (`Issuer`, `mint_*` / `peek_*` / `unwrap_*`) translating backend raw IDs into unforgeable linear handles; issuer bit 63 stays clear so IDs never collide with `Gpu.Sim` issuers. |
+| `service.blood` | Capability-safe `service Gpu` contract with typestate encoder/pass transitions, explicit `Fence` submission, samplers, extended/depth-only pipelines, texture views, region copies, dynamic bindings, push constants, indirect draws/dispatches, multi-attachment and view render builders, barriers, and timestamp queries. |
+| `extensions.blood` | `Swapchain`, `Interop`, and `RayTracing` services with native surface handles, present modes, `SurfaceConfig` validation, external-memory handles, and ray-tracing capabilities. |
+| `sim/sim.blood` (with `sim/{ops,state}.blood`) | Sealed multi-service `Gpu.Sim` layer (`provide { Gpu.Sim }` supplies both `Gpu` and `SimGpuTape`) with automatic `SIM_ISSUER_TAG`-tagged issuer IDs, fault injection, deferred fences, device loss, canonical `SimOp` tracing, texture-view tracking/aliasing, mip/layer/z region copies, and transient attachment load/store rules. |
 
 ## Conventions
 
@@ -41,3 +45,6 @@ hardware last mile.
   key never displaces an existing entry), then loop on `next_evict`, retire the underlying GPU
   resource (destroying it only after `LeaseTracker.reclaim` confirms no fence still holds it),
   call `remove`, and call `insert`.
+- `TEX_TRANSIENT` textures use exactly `TEX_RENDER_ATTACHMENT | TEX_TRANSIENT` with one mip and
+  reject `LoadOp.Load` / `StoreOp.Store` and resolve targets. `SimTexture.data` lays storage out
+  mip-major then slice, keeping mip 0 at byte offset 0 so whole-texture copies stay identical.
