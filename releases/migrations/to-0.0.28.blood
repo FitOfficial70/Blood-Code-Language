@@ -1,0 +1,13 @@
+// Migration rules for v0.0.28 (schema_version 1).
+
+Migration {
+    schema_version: 1
+    to: "0.0.28"
+    rules: [
+        .Note {
+            symbol: "blood_core.CACHE_FORMAT"
+            message: "bumped from 46 to 47 (older local compiler cache entries are rebuilt)"
+            origin: .Blood
+        }
+    ]
+}
