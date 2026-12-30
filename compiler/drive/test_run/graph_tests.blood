@@ -408,3 +408,314 @@ test "bare blood test and dot skip inline tests in fetched external dependencies
         assert ran.failed == 0u64
     }
 }
+
+@derive(Copy)
+priv struct GtOpenCounts {
+    backing: u64 = 0u64
+    std_names: u64 = 0u64
+    std_sources: u64 = 0u64
+}
+
+priv layer GtCountOpenFs(
+    backing_path: str,
+    move counts: std.sync.Shared<std.sync.Mutex<GtOpenCounts>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<GtOpenCounts, ()>(counts, |mut c: GtOpenCounts| {
+            if backing_path != "" && path == backing_path { c.backing += 1u64 }
+            if path.ends_with("/std.names") { c.std_names += 1u64 }
+            if path.ends_with("/std.sources") { c.std_sources += 1u64 }
+        })
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv fn gt_select_cached_counted(
+    backing_path: str,
+    mut owner: blood.store_v2.Session,
+    move prior: Option<blood.store_v2.Session>,
+    decls: Vec<V2Decl>,
+    q: blood.query.QueryRequest,
+    req: TestRequest,
+    args: Vec<K2TargetArg>,
+    dir: str,
+    reach_dir: str,
+    test_paths: Set<str>,
+) -> (K2Selection, GtOpenCounts) needs { std.sys.Fs, std.sys.Process } fails { HostRefusal } {
+    let counts = std.sync.Shared.new_mutex<GtOpenCounts>(GtOpenCounts {})
+    defer std.sync.Shared.release_mutex<GtOpenCounts>(move counts)
+    let layer_counts = counts.share()
+    let res = provide { GtCountOpenFs(backing_path.clone(), move layer_counts) } {
+        try k2_select_cached(
+            mut owner, move prior, decls, q, req, args, dir,
+            .Update(reach_dir.clone()), .None, false, test_paths,
+        )
+    }
+    let snap = std.sync.Shared.with_mutex<GtOpenCounts, GtOpenCounts>(
+        counts, |mut c: GtOpenCounts| -> GtOpenCounts { c },
+    )
+    match move res {
+        .Ok(sel) => (move sel, snap)
+        .Err(err) => fail err
+    }
+}
+
+priv fn gt_select_full_counted(
+    backing_path: str,
+    mut owner: blood.store_v2.Session,
+    move prior: Option<blood.store_v2.Session>,
+    decls: Vec<V2Decl>,
+    q: blood.query.QueryRequest,
+    req: TestRequest,
+    args: Vec<K2TargetArg>,
+    dir: str,
+    test_paths: Set<str>,
+) -> (K2Selection, GtOpenCounts) needs { std.sys.Fs } fails { HostRefusal } {
+    let counts = std.sync.Shared.new_mutex<GtOpenCounts>(GtOpenCounts {})
+    defer std.sync.Shared.release_mutex<GtOpenCounts>(move counts)
+    let layer_counts = counts.share()
+    let res = provide { GtCountOpenFs(backing_path.clone(), move layer_counts) } {
+        try k2_select(
+            mut owner, move prior, decls, q, req, args, dir, false, .Complete, test_paths,
+        )
+    }
+    let snap = std.sync.Shared.with_mutex<GtOpenCounts, GtOpenCounts>(
+        counts, |mut c: GtOpenCounts| -> GtOpenCounts { c },
+    )
+    match move res {
+        .Ok(sel) => (move sel, snap)
+        .Err(err) => fail err
+    }
+}
+
+test "k2_select_cached skips std backing catalog on bare and local path selections" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved_env = bp_save_env([
+            "BLOOD_CACHE_DIR", "BLOOD_OBJ_CACHE", "BLOOD_QUERY_V2_COLD",
+            "BLOOD_STD_SNAPSHOT", "BLOOD_VERIFY", "XDG_CACHE_HOME", "LOCALAPPDATA",
+        ])
+        defer { bp_restore_env(saved_env) }
+        bp_unsetenv("BLOOD_CACHE_DIR")
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
+        bp_unsetenv("BLOOD_VERIFY")
+        let raw_dir = std.os.temp_dir(sse_tmp(), "k2-select-lazy-roots")?
+        let dir = std.sys.Fs.resolve(raw_dir)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache_home = "$dir/xdg-cache"
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", cache_home)
+        blood.drive_core.host_setenv("LOCALAPPDATA", cache_home)
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
+
+        kf_seed_std(dir)?
+        let proj = "$dir/proj"
+        std.os.mkdir_all("$proj/src")?
+        std.sys.Fs.write("$proj/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        std.sys.Fs.write("$proj/src/helper.blood", std.bytes.of_str("namespace app;\npub fn bump(x: u64) -> u64 { x + 1u64 }\n"))?
+        std.sys.Fs.write("$proj/src/suite_tests.blood", std.bytes.of_str("namespace app;\ntest \"t_alpha\" { assert bump(1u64) == 2u64 }\ntest \"t_beta\" { assert bump(2u64) == 3u64 }\n"))?
+
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(131), "")?
+        let prof = blood.drive_core.RunProfile.off()
+        let db = "$dir/db"
+        let lib_seed = kf_open_std(mut disk, dir, id)?
+        let check_inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }
+        assert qv2_run(check_inv, proj, mut lib_seed, id, mut prof)?.code == 0u8
+
+        let lib = kf_open_std(mut disk, dir, id)?
+        let backing = query_std_backing(lib)
+        let backing_path = "${std_bundle(lib.dir, lib.key)}/backing.pack"
+        assert std.sys.Fs.exists(backing_path)?
+        let store = k2_store_dir(db)
+        let owner_prep = qv2_open_writer(store, blood.query.K2_WRITER, "main", backing).value()?
+        let test_inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Test { req: TestRequest {} } }
+        let q = qv2_request(db, test_inv.cmd, id)
+        let stage_target = blood.query.CloseTarget { triple: blood.drive_core.host_target_triple(), dev_image: false }
+        let p_phase = blood.drive_core.start_span(mut prof, .Discover)
+        let prep = qv2_admit_and_stage_checkout(mut disk, test_inv, proj, mut lib, mut owner_prep, mut q, mut prof, mut p_phase, move stage_target, [])?
+        let _ = blood.drive_core.finish_span(mut prof, p_phase)
+        let K2PreparedCheckout { decls: raw_decls, sites, program, .. } = move prep
+        let decls = k2_prepared_decls(mut owner_prep, q.cache_dir, move raw_decls, sites)
+        let test_paths = Set.new<str>()
+        for f in program.files.view_of() {
+            if f.is_test { let _ = test_paths.insert_str_view(f.path) }
+        }
+        let reach_dir = "$dir/reach"
+
+        // 1. Bare workspace, bare `-k`, targeted local `-k` (with prior), and direct test file
+        //    (without prior) all match full `k2_select` without opening `backing.pack`.
+        let local_cases: Vec<(str, TestRequest, bool, bool)> = [
+            ("bare", TestRequest {}, false, true),
+            ("bare-k", TestRequest { filter: ["t_alpha"] }, false, true),
+            ("file-k", TestRequest { targets: ["src/suite_tests.blood"], filter: ["t_alpha"] }, true, false),
+            ("file", TestRequest { targets: ["src/suite_tests.blood"] }, false, false),
+        ]
+        for (tag, req, with_prior, tests_only) in local_cases {
+            let args = k2_local_args(req)
+            let o_fast = qv2_open_writer(store, blood.query.K2_WRITER, "main", backing).value()?
+            let p_fast: Option<blood.store_v2.Session> = if with_prior { .Some(o_fast.clone()) } else { .None }
+            let d_fast = "$dir/fast-$tag"
+            std.sys.Fs.make_dir_all(d_fast)?
+            let (fast, fast_c) = gt_select_cached_counted(
+                backing_path, mut o_fast, move p_fast, decls, q,
+                req.clone(), args, d_fast, reach_dir, test_paths,
+            )?
+
+            let o_full = qv2_open_writer(store, blood.query.K2_WRITER, "main", backing).value()?
+            let p_full: Option<blood.store_v2.Session> = if with_prior { .Some(o_full.clone()) } else { .None }
+            let d_full = "$dir/full-$tag"
+            std.sys.Fs.make_dir_all(d_full)?
+            let (full, full_c) = gt_select_full_counted(
+                backing_path, mut o_full, move p_full, decls, q,
+                req, args, d_full, test_paths,
+            )?
+
+            assert full_c.backing > 0u64
+            assert fast_c.backing == 0u64
+            assert fast.reach is .Direct
+            assert fast.plan == full.plan
+            let want_ids: Vec<blood_core.DefId> = [
+                r.id for r in full.roots
+                if !r.dependency && (!tests_only || !(r.kind is .Definition))
+            ]
+            let got_ids: Vec<blood_core.DefId> = [r.id for r in fast.roots]
+            assert got_ids == want_ids
+            if tests_only { assert fast.roots.len() == 2u64 }
+        }
+
+        // 2. Non-test helper target (needs caller reachability) and explicit `std/` target
+        //    fall back to the full catalog and still match `k2_select`.
+        let fallback_cases: Vec<(str, TestRequest)> = [
+            ("helper", TestRequest { targets: ["src/helper.blood"] }),
+            ("std", TestRequest { targets: ["std/"] }),
+        ]
+        for (tag, req) in fallback_cases {
+            let args = k2_local_args(req)
+            let o_fast = qv2_open_writer(store, blood.query.K2_WRITER, "main", backing).value()?
+            let d_fast = "$dir/fb-fast-$tag"
+            std.sys.Fs.make_dir_all(d_fast)?
+            let (fast, _) = gt_select_cached_counted(
+                backing_path, mut o_fast, .None, decls, q,
+                req.clone(), args, d_fast, reach_dir, test_paths,
+            )?
+            let o_full = qv2_open_writer(store, blood.query.K2_WRITER, "main", backing).value()?
+            let d_full = "$dir/fb-full-$tag"
+            std.sys.Fs.make_dir_all(d_full)?
+            let (full, _) = gt_select_full_counted(
+                backing_path, mut o_full, .None, decls, q,
+                req, args, d_full, test_paths,
+            )?
+            assert fast.plan == full.plan
+        }
+
+        // 3. Unbound and duplicate local test declarations still fail closed.
+        let sample_idx: Option<u64> = for i in 0..decls.len() {
+            if decls[i].is_test && !k2_decl_is_dependency(decls[i]) { break .Some(i) }
+        } else { .None }
+        let .Some(si) = sample_idx else { fail NotFound {} }
+        let sample = decls[si].clone()
+        let dup_decls = decls.clone()
+        dup_decls.push(sample.clone())
+        let o_dup = qv2_open_writer(store, blood.query.K2_WRITER, "main", backing).value()?
+        assert (try k2_select_cached(mut o_dup, .None, dup_decls, q, TestRequest {}, [], "$dir/dup", .Update(reach_dir.clone()), .None, false)) is .Err(_)
+
+        let bad_decls = decls.clone()
+        let bad_name = blood_core.DefName { pkg: sample.name.pkg.clone(), ns: sample.name.ns.clone(), label: "missing_case" }
+        bad_decls.push(V2Decl { store_name: "app.missing_case", name: bad_name, ..sample })
+        let o_bad = qv2_open_writer(store, blood.query.K2_WRITER, "main", backing).value()?
+        assert (try k2_select_cached(mut o_bad, .None, bad_decls, q, TestRequest {}, [], "$dir/bad", .Update(reach_dir), .None, false)) is .Err(_)
+    }
+}
+
+test "k2_test_resolve_std_proofs deduplicates exec and cold reach probes" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved_env = bp_save_env([
+            "BLOOD_CACHE_DIR", "BLOOD_OBJ_CACHE", "BLOOD_QUERY_V2_COLD",
+            "BLOOD_STD_SNAPSHOT", "BLOOD_VERIFY", "BLOOD_TEST_COHORT",
+            "XDG_CACHE_HOME", "LOCALAPPDATA",
+        ])
+        defer { bp_restore_env(saved_env) }
+        bp_unsetenv("BLOOD_CACHE_DIR")
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
+        bp_unsetenv("BLOOD_VERIFY")
+        blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "0")
+        let raw_dir = std.os.temp_dir(sse_tmp(), "k2-std-proofs-dedup")?
+        let dir = std.sys.Fs.resolve(raw_dir)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache_home = "$dir/xdg-cache"
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", cache_home)
+        blood.drive_core.host_setenv("LOCALAPPDATA", cache_home)
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
+
+        kf_seed_std(dir)?
+        let proj = "$dir/proj"
+        std.os.mkdir_all("$proj/src")?
+        std.sys.Fs.write("$proj/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        std.sys.Fs.write("$proj/src/suite_tests.blood", std.bytes.of_str("namespace app;\ntest \"t_one\" { assert 1u64 == 1u64 }\n"))?
+
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(137), "")?
+        let prof = blood.drive_core.RunProfile.off()
+        let db = "$dir/db"
+        let lib_seed = kf_open_std(mut disk, dir, id)?
+        let check_inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }
+        assert qv2_run(check_inv, proj, mut lib_seed, id, mut prof)?.code == 0u8
+
+        let lib = kf_open_std(mut disk, dir, id)?
+        let owner = qv2_open_writer(k2_store_dir(db), blood.query.K2_WRITER, "main", query_std_backing(lib)).value()?
+        let pin = blood.query.CacheStamp.of(owner)
+        let gen = owner.owner().generation.value
+        let test_inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Test { req: TestRequest {} } }
+        let q = qv2_request(db, test_inv.cmd, id)
+        let stage_target = blood.query.CloseTarget { triple: blood.drive_core.host_target_triple(), dev_image: false }
+        let p_phase = blood.drive_core.start_span(mut prof, .Discover)
+        let prep = qv2_admit_and_stage_checkout(mut disk, test_inv, proj, mut lib, mut owner, mut q, mut prof, mut p_phase, move stage_target, [])?
+        let _ = blood.drive_core.finish_span(mut prof, p_phase)
+
+        // Direct-execution probe (`dev_image: true`) and cold-reach probe (`dev_image: false`)
+        // normalize to the same `StdSource` key, so `std.names` and `std.sources` open once each.
+        let q_direct = q.clone()
+        let tkey = blood.query.close_target_key()
+        let .Some(traw) = q_direct.parameters.get_cloned(tkey) else { fail NotFound {} }
+        let ct = blood_core.unpacked<blood.query.CloseTarget>(traw.view_of()) ?? fail NotFound {}
+        ct.dev_image = true
+        q_direct.parameters.insert(tkey, blood_core.packed(ct))
+
+        let lib_both = kf_open_std(mut disk, dir, id)?
+        assert lib_both.verified_tables is .None
+        let c_both = std.sync.Shared.new_mutex<GtOpenCounts>(GtOpenCounts {})
+        defer std.sync.Shared.release_mutex<GtOpenCounts>(move c_both)
+        let lc_both = c_both.share()
+        let scratch = "$dir/scratch"
+        let both = provide { GtCountOpenFs("", move lc_both) } {
+            k2_test_resolve_std_proofs(disk, lib_both, prep.sites, q_direct, scratch, false, db, pin, true, true, true, true, gen)
+        }
+        let snap_both = std.sync.Shared.with_mutex<GtOpenCounts, GtOpenCounts>(
+            c_both, |mut c: GtOpenCounts| -> GtOpenCounts { c },
+        )
+        let K2TestStdProofs { exec: both_exec, cold_reach: both_reach } = move both
+        let .Some(exec_src) = both_exec else { fail NotFound {} }
+        let .Some(reach_src) = both_reach else { fail NotFound {} }
+        assert exec_src.dir == reach_src.dir
+        assert snap_both.std_names == 1u64 && snap_both.std_sources == 1u64
+
+        // Bare workspace runs pass `may_need_reach = false`, leaving `cold_reach` absent.
+        let lib_bare = kf_open_std(mut disk, dir, id)?
+        assert lib_bare.verified_tables is .None
+        let c_bare = std.sync.Shared.new_mutex<GtOpenCounts>(GtOpenCounts {})
+        defer std.sync.Shared.release_mutex<GtOpenCounts>(move c_bare)
+        let lc_bare = c_bare.share()
+        let bare = provide { GtCountOpenFs("", move lc_bare) } {
+            k2_test_resolve_std_proofs(disk, lib_bare, prep.sites, q, scratch, false, db, pin, true, false, true, true, gen, false)
+        }
+        let snap_bare = std.sync.Shared.with_mutex<GtOpenCounts, GtOpenCounts>(
+            c_bare, |mut c: GtOpenCounts| -> GtOpenCounts { c },
+        )
+        assert bare.exec is .Some(_) && bare.cold_reach is .None
+        assert snap_bare.std_names == 1u64 && snap_bare.std_sources == 1u64
+    }
+}

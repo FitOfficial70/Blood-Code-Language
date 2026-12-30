@@ -1588,6 +1588,51 @@ fn k2_reach_finish(
     pair
 }
 
+/// Decide whether `k2_select_cached` can attempt selection from non-dependency declarations
+/// alone without admitting the full store catalog.
+priv fn k2_local_roots_mode(
+    decls: [V2Decl],
+    req: TestRequest,
+    args: [K2TargetArg],
+    has_prior: bool,
+    test_paths: Set<str>,
+) -> Option<K2LocalRootsMode> {
+    if req.exact_targets.len() != 0 || req.cases is .Replay { return .None }
+    if req.targets.len() == 0 { return .Some(.WorkspaceTests) }
+    if !(req.cases is .Default) || req.all_reaching || args.len() == 0 { return .None }
+    let has_filter = req.filter.len() != 0u64
+    // Without `-k`, `k2_filter_local` cannot fire, and a present `prior` still runs
+    // `k2_select_retired` over the full catalog.
+    if !has_filter && has_prior { return .None }
+    for i in 0..args.len() {
+        if args[i].path_key == "" { return .None }
+    }
+    let hit: Vec<bool> = [false for _ in 0..args.len()]
+    let has_test_file: Vec<bool> = [false for _ in 0..args.len()]
+    let has_non_test_def: Vec<bool> = [false for _ in 0..args.len()]
+    for i in 0..decls.len() {
+        let d = decls[i]
+        let is_dep = k2_decl_is_dependency(d)
+        let is_tf = !has_filter && !is_dep && (test_file_path(d.path) || qv2_form_batch(test_paths, d.path) is .Test)
+        for a in 0..args.len() {
+            let key = args[a].path_key
+            if is_dep {
+                if key != "." && k2_file_hit(key, d.path) { return .None }
+                continue
+            }
+            if !k2_file_hit(key, d.path) { continue }
+            hit[a] = true
+            if is_tf { has_test_file[a] = true }
+            else if !d.is_test { has_non_test_def[a] = true }
+        }
+    }
+    for a in 0..args.len() {
+        if !hit[a] { return .None }
+        if !has_filter && !has_test_file[a] && has_non_test_def[a] { return .None }
+    }
+    .Some(.LocalPaths)
+}
+
 fn k2_select_cached(
     mut owner: blood.store_v2.Session, move prior: Option<blood.store_v2.Session>,
     decls: Vec<V2Decl>, q: blood.query.QueryRequest, req: TestRequest, args: Vec<K2TargetArg>,
@@ -1606,6 +1651,31 @@ fn k2_select_cached(
     let t0 = std.rt.monotonic_ns()
     let rq = k2_reach_request(q)
     let capture = K2TestCapture { fence: owner.view().fence(), target: k2_query_target_triple(q) }
+    if k2_local_roots_mode(decls.view_of(), req, args.view_of(), prior is .Some(_), test_paths) is .Some(mode) {
+        let local_roots = k2_roots_local(mut owner, capture.fence, decls.view_of(), mode, req.cases, test_paths)?
+        if mode is .LocalPaths && k2_filter_local(local_roots, req, args) is .Some(ask) {
+            times.push(("roots", std.rt.monotonic_ns() - t0))
+            k2_load_candidate_meta(mut owner, mut local_roots, capture, K2Change {}, req, ask)?
+            k2_ensure_selection_current(owner, capture.fence)?
+            let plan = k2_plan(capture, local_roots, req, K2Change {}, ask)
+            times.push(("filter-local", std.rt.monotonic_ns() - t0))
+            return K2Selection { times, plan, roots: local_roots, query: q.clone(), request: req.clone() }
+        }
+        if mode is .WorkspaceTests || prior is .None {
+            let change = k2_select_retired(
+                owner, mut prior, rq, local_roots, req, args, capture.fence, was_cold, backing_verify,
+            )?
+            let ask = k2_targets(local_roots, req, args, change)
+            if !k2_needs_callers(ask) && ask.refused.len() == 0 {
+                times.push(("roots", std.rt.monotonic_ns() - t0))
+                k2_load_candidate_meta(mut owner, mut local_roots, capture, change, req, ask)?
+                k2_ensure_selection_current(owner, capture.fence)?
+                let plan = k2_plan(capture, local_roots, req, change, ask)
+                times.push(("plan", std.rt.monotonic_ns() - t0))
+                return K2Selection { times, plan, roots: local_roots, query: q.clone(), request: req.clone() }
+            }
+        }
+    }
     let entries = try { qv2_entries(mut owner)? } catch { fault => fail HostRefusal { text: qv2_query_fault_text(fault) } }
     let roots = k2_roots_with(mut owner, entries.view_of(), decls, req.cases, test_paths)?
     times.push(("roots", std.rt.monotonic_ns() - t0))

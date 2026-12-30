@@ -90,6 +90,81 @@ priv fn k2_load_candidate_meta(
     }
 }
 
+priv fn k2_decl_is_dependency(d: V2Decl) -> bool {
+    d.name.pkg == "std" || blood.drive_core.pkg_external_dir(d.path)
+}
+
+priv fn k2_root_from_decl(
+    mut owner: blood.store_v2.Session,
+    d: V2Decl,
+    id: blood_core.DefId,
+    cases: TestCases,
+    test_paths: Set<str>,
+) -> K2TestRoot needs { std.sys.Fs } fails { HostRefusal } {
+    let kind: K2Declaration = if !d.is_test { .Definition } else if cases is .Default { .Plain } else { k2_case_shape(mut owner, id, d.name)? }
+    K2TestRoot {
+        id,
+        name: blood.declared_join(d.name.ns, d.name.label),
+        path: d.path.clone(),
+        kind,
+        dependency: k2_decl_is_dependency(d),
+        pkg: d.name.pkg.clone(),
+        test_file: qv2_form_batch(test_paths, d.path) is .Test,
+    }
+}
+
+/// Subset of `decls` that `k2_select_cached` can resolve via candidate-key lookup instead of
+/// walking the entire `std`/dependency catalog with `qv2_entries`.
+@derive(Copy)
+priv enum K2LocalRootsMode {
+    /// Bare workspace selection: only non-dependency test declarations are consulted by
+    /// `k2_targets`, `k2_plan`, or downstream execution (including cohort widening).
+    WorkspaceTests
+    /// Targeted `.Default` selection without `--all-reaching` whose operands all hit live
+    /// non-dependency paths and no dependency path: resolve all non-dependency declarations.
+    LocalPaths
+}
+
+/// Resolve `DefId`s for the non-dependency subset selected by `mode` using batched candidate-key
+/// admission (`qv2_admit_candidate_keys` + `qv2_id_from_key`), avoiding `Session.admit_catalog`
+/// over mounted `std` and external dependency pages.
+priv fn k2_roots_local(
+    mut owner: blood.store_v2.Session,
+    fence: blood_core.PublishFence,
+    decls: [V2Decl],
+    mode: K2LocalRootsMode,
+    cases: TestCases,
+    test_paths: Set<str>,
+) -> Vec<K2TestRoot> needs { std.sys.Fs } fails { HostRefusal } {
+    let picked: Vec<u64> = []
+    let keys: Vec<blood_core.InputKey> = []
+    let tests_only = mode is .WorkspaceTests
+    for i in 0..decls.len() {
+        let d = decls[i]
+        if tests_only && !d.is_test { continue }
+        if k2_decl_is_dependency(d) { continue }
+        picked.push(i)
+        keys.push(blood.store_v2.candidate(d.name))
+    }
+    if picked.len() == 0 { return [] }
+    if keys.len() == 1 { owner.prepare_routing() }
+    let failed_at = qv2_admit_candidate_keys(mut owner, fence, keys.view_of())
+    let seen = Set.with_capacity<blood_core.DefName>(picked.len())
+    let roots: Vec<K2TestRoot> = Vec.with_capacity(picked.len())
+    for k in 0..picked.len() {
+        let d = decls[picked[k]]
+        if !seen.insert(d.name.clone()) {
+            fail HostRefusal { text: "unbound K2 declaration ${d.store_name}" }
+        }
+        if failed_at == .Some(k) {
+            fail HostRefusal { text: "unavailable prepared binding ${d.name.label}" }
+        }
+        let id = qv2_id_from_key(mut owner, fence, keys[k], d.name.label)?
+        roots.push(k2_root_from_decl(mut owner, d, id, cases, test_paths)?)
+    }
+    roots
+}
+
 fn k2_roots_with(
     mut owner: blood.store_v2.Session,
     entries: [blood_core.DefEntry],
@@ -102,16 +177,7 @@ fn k2_roots_with(
     let roots: Vec<K2TestRoot> = Vec.with_capacity(decls.len())
     for d in decls {
         let id = ids.remove(d.name) ?? fail HostRefusal { text: "unbound K2 declaration ${d.store_name}" }
-        let kind: K2Declaration = if !d.is_test { .Definition } else if cases is .Default { .Plain } else { k2_case_shape(mut owner, id, d.name)? }
-        roots.push(K2TestRoot {
-            id,
-            name: blood.declared_join(d.name.ns, d.name.label),
-            path: d.path.clone(),
-            kind,
-            dependency: d.name.pkg == "std" || blood.drive_core.pkg_external_dir(d.path),
-            pkg: d.name.pkg.clone(),
-            test_file: qv2_form_batch(test_paths, d.path) is .Test,
-        })
+        roots.push(k2_root_from_decl(mut owner, d, id, cases, test_paths)?)
     }
     if !ids.is_empty() { fail HostRefusal { text: "incomplete K2 declaration catalog" } }
     roots
