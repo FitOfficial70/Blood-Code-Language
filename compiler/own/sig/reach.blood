@@ -299,7 +299,12 @@ priv fn sg_closure_unshared(root: blood.cfg.Cfg, env: blood.Sigs, oracle: Callee
                     blood.Callee.Slot { slot } => sg_slot_unshared(oracle.slot_sigs, slot)
                     blood.Callee.SelfRef => if oracle.self_sig is Option.Some { value: cs } { cs.unshared_extern } else { Option.None }
                     blood.Callee.Member { index } => if index.to_u64() < oracle.group_sigs.len() && oracle.group_sigs[index.to_u64()] is Option.Some { value: cs } { cs.unshared_extern } else { Option.None }
-                    _ => Option.None
+                    .Local { local } => {
+                        let cfg = if local.to_u64() < body.locals.rows.len() { body } else { root }
+                        if blood.check.foreign_cfn_local_fn(env, cfg, local) is .Some {
+                            .Some(STD_FFI_CFN_ORIGIN)
+                        } else { .None }
+                    }
                 }
                 found = unshared_join(found, direct)
                 for ev in evidence {
@@ -328,7 +333,12 @@ priv fn sg_ops_host_reach(root: blood.cfg.Cfg, body: blood.cfg.Cfg, env: blood.S
                     blood.Callee.Slot { slot } => sg_slot_host_reach(slot_sigs, slot)
                     blood.Callee.SelfRef => if self_sig is Option.Some { value: cs } { cs.host_reach } else { 0u32 }
                     blood.Callee.Member { index } => if index.to_u64() < group_sigs.len() && group_sigs[index.to_u64()] is Option.Some { value: cs } { cs.host_reach } else { 0u32 }
-                    _ => 0u32
+                    .Local { local } => {
+                        let cfg = if local.to_u64() < body.locals.rows.len() { body } else { root }
+                        if blood.check.foreign_cfn_local_fn(env, cfg, local) is .Some {
+                            blood.Cap.Unsafe.bit()
+                        } else { 0 }
+                    }
                 }
                 found = found | direct
                 found = found | sg_call_evidence_host_reach(body.evidence, env, slot_sigs, n, evidence, sg_call_recv_op(env, callee), target_os_mask)?

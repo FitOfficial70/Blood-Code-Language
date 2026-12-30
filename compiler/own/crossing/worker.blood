@@ -170,7 +170,12 @@ priv fn cx_worker_layers(root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Op
                     blood.Callee.Slot { slot } => if slot.to_u64() < oracle.slot_sigs.len() && oracle.slot_sigs[slot.to_u64()] is Option.Some(cs) && cs.unshared_extern is Option.Some(origin) { bad = Option.Some(blood.WorkerViolation.UnsharedExtern { origin }) }
                     blood.Callee.SelfRef => if oracle.self_sig is Option.Some(cs) && cs.unshared_extern is Option.Some(origin) { bad = Option.Some(blood.WorkerViolation.UnsharedExtern { origin }) }
                     blood.Callee.Member { index } => if index.to_u64() < oracle.group_sigs.len() && oracle.group_sigs[index.to_u64()] is Option.Some(cs) && cs.unshared_extern is Option.Some(origin) { bad = Option.Some(blood.WorkerViolation.UnsharedExtern { origin }) }
-                    _ => ()
+                    .Local { local } => {
+                        let cfg = if local.to_u64() < body.locals.rows.len() { body } else { root }
+                        if blood.check.foreign_cfn_local_fn(env, cfg, local) is .Some {
+                            bad = .Some(.UnsharedExtern { origin: STD_FFI_CFN_ORIGIN })
+                        }
+                    }
                 }
                 if bad is Option.None {
                     bad = for ev in evidence {
