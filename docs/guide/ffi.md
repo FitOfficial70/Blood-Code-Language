@@ -59,6 +59,6 @@ pub struct Quad {
 - Imports: `extern service` + `ffi.symbols`; `common: Link { ld_flags: ["--allow-undefined"] }` needs own pkg.
 - Buffers: `[T]`/`mut [T]` or `Option<Ptr<T>>`/`MutPtr` + `CSize`. JS: `u32` signed (`x >>> 0`), `u64` `BigInt`; refresh views on `memory.grow`.
 - Scratch: `e.blood_alloc(n, 16) >>> 0` (0 fails), `e.blood_free(p, n)`; call `__wasm_call_ctors()` once if exported.
-- Host `bool`: pass `0`/`1` (`@export`/`@c_fn` & by-value unpadded 1-leaf record: bit 0; import/callback/`mut`: low byte != 0); narrow ints/enum tags cut to width.
+- Host `bool`: pass `0`/`1`; values `> 1` trap `assertion_failed` at every FFI crossing (low byte for `bool` and 1-leaf records, full width for wider C ints); narrow ints/enum tags cut to width.
 
 See also: `blood guide std`, `blood map --sig 'abi.*'`.
