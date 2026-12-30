@@ -755,10 +755,15 @@ priv fn pkg_tree_scan_cb_decls(tree: blood.Surface, mut plain_fns: Set<str>) -> 
     false
 }
 
-/// Whether any parsed type path in `tree.types` names `CFn` (bare or dot-qualified).
+/// Whether any parsed type path in `tree.types` names a callable `CFn<fn(...)>` (bare or
+/// dot-qualified). Opaque marker handles such as `CFn<Marker>` cannot receive a plain-fn coercion.
 priv fn pkg_tree_has_cfn_type(tree: blood.Surface) -> bool {
     for ty in tree.types {
-        if ty.kind is .Path { name, .. } && (name == "CFn" || name.ends_with(".CFn")) {
+        if ty.kind is .Path { name, args }
+            && (name == "CFn" || name.ends_with(".CFn"))
+            && args.len() == 1
+            && pkg_ty_is_fn_or_closure(tree, args[0], 0)
+        {
             return true
         }
     }

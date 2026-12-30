@@ -540,6 +540,19 @@ test "pkg_ordinary_uses_callbacks ignores CFn text in comments and strings" {
         ], "\n")
         assert !nl_uses_cb(decoy)?
 
+        let opaque = std.text.join([
+            "namespace dep",
+            "struct Marker { tag: u8 }",
+            "fn pass(cb: std.ffi.CFn<Marker>) -> std.ffi.CFn<Marker> { cb }",
+            "fn add1(x: u64) -> u64 { x + 1 }",
+            "fn apply(x: u64) -> u64 {",
+            "    let f: fn(u64) -> u64 = add1",
+            "    f(x)",
+            "}",
+            "",
+        ], "\n")
+        assert !nl_uses_cb(opaque)?
+
         let bare_cfn = std.text.join([
             "namespace dep",
             "fn add1(x: u64) -> u64 { x + 1 }",
