@@ -8,12 +8,11 @@
 namespace bsqlite
 
 priv const FTS_TOMB_MINSLOT: u64 = 32
-/// Write-side rehash cap (full-table rehash buffers all output pages in memory).
+/// Write-side rehash cap and direct-mapped read-cache slot cap per open segment cursor.
+/// Page counts up to this limit stay collision-free; larger counts evict and refund in place.
 priv const FTS_TOMB_MAX_PAGES: u64 = 16_384
 /// Maximum valid FTS5 `nPgTombstone` (31-bit signed count; fits in the 37-bit rowid page field).
 priv const FTS_TOMB_MAX_READ_PAGES: u64 = 0x7fff_ffffu64
-/// Direct-mapped read-cache slot cap per open segment cursor.
-priv const FTS_TOMB_CACHE_SLOTS: u64 = 64
 
 @inline
 priv fn fts_tomb_rowid(segid: u64, ipg: u64) -> i64 {
@@ -73,14 +72,9 @@ priv fn fts_tomb_is_deleted(mut p: Pager, sh: FtsShadows, mut tc: FtsTombCache, 
     if tc.n_pg == 0 { return false }
     if tc.n_pg > FTS_TOMB_MAX_READ_PAGES { fail Error.Corrupt }
     if tc.slots.len() == 0 {
-        let n_slots = std.num.min(tc.n_pg, FTS_TOMB_CACHE_SLOTS)
-        let elem = std.mem.size_of<Option<FtsTombSlot>>()
-        let .Some(slots_bytes) = vec_grow_delta_bytes(0, 0, n_slots, elem) else {
-            fail Error.ResourceLimit
-        }
-        charge(mut retained, slots_bytes)?
+        let n_slots = std.num.min(tc.n_pg, FTS_TOMB_MAX_PAGES)
+        let (slots, slots_bytes) = alloc_vec_charged<Option<FtsTombSlot>>(n_slots, mut retained)?
         tc.retained += slots_bytes
-        let slots: Vec<Option<FtsTombSlot>> = Vec.with_capacity(n_slots)
         for _ in 0..n_slots { slots.push(.None) }
         tc.slots = move slots
     }

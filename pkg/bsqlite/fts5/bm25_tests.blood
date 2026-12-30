@@ -746,32 +746,53 @@ test "FTS5 FtsTombCache bounds slots, reads past write cap, and refunds on evict
         let sh = fts_open_shadows_cat(cat, cat.schema.fts[fi])?
         let dec = decode_new()
 
+        let elem = std.mem.size_of<Option<FtsTombSlot>>()
+
+        // Page counts <= FTS_TOMB_MAX_PAGES (e.g. n_pg = 127) stay collision-free (ipg 0 and 64 coexist).
+        let p127_0 = Vec.filled(8 + 32 * 4, 0u8)
+        p127_0[0] = 4u8
+        assert fts_tomb_add_to_page(mut p127_0, false, 127, 127u64)? == 0u8
+        let p127_64 = Vec.filled(8 + 32 * 4, 0u8)
+        p127_64[0] = 4u8
+        assert fts_tomb_add_to_page(mut p127_64, false, 127, 64u64)? == 0u8
+        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(76, 0), p127_0.view_of(), mut db.session.tree)?
+        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(76, 64), p127_64.view_of(), mut db.session.tree)?
+        let tc127 = fts_tomb_cache_new(FtsSeg { segid: 76, pgno_first: 1, pgno_last: 1, n_pg_tombstone: 127 })
+        let r127: u64 = 0
+        assert fts_tomb_is_deleted(mut db.session.pager, sh, mut tc127, 127, mut r127, mut dec)?
+        assert fts_tomb_is_deleted(mut db.session.pager, sh, mut tc127, 64, mut r127, mut dec)?
+        assert tc127.slots.len() == 127
+        assert tc127.slots[0] is .Some
+        assert tc127.slots[64] is .Some
+        assert tc127.retained == vec_alloc_bytes(tc127.slots.cap(), elem) + p127_0.len() + p127_64.len()
+        assert r127 == tc127.retained
+
         // n_pg > FTS_TOMB_MAX_PAGES (16_384) and up to FTS_TOMB_MAX_READ_PAGES read in O(1) slots.
-        let n_pg: u64 = 20_000
+        let cap = FTS_TOMB_MAX_PAGES
+        let n_pg: u64 = 40_000
         let segid: u64 = 77
         let pg0 = Vec.filled(8 + 32 * 4, 0u8)
         pg0[0] = 4u8
-        assert fts_tomb_add_to_page(mut pg0, false, n_pg, 20_000u64)? == 0u8
-        let pg64 = Vec.filled(8 + 48 * 4, 0u8)
-        pg64[0] = 4u8
-        assert fts_tomb_add_to_page(mut pg64, false, n_pg, 64u64)? == 0u8
+        assert fts_tomb_add_to_page(mut pg0, false, n_pg, n_pg)? == 0u8
+        let pg_col = Vec.filled(8 + 48 * 4, 0u8)
+        pg_col[0] = 4u8
+        assert fts_tomb_add_to_page(mut pg_col, false, n_pg, cap)? == 0u8
         let pg1 = Vec.filled(8 + 32 * 4, 0u8)
         pg1[0] = 4u8
         assert fts_tomb_add_to_page(mut pg1, false, n_pg, 1u64)? == 0u8
         fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(segid, 0), pg0.view_of(), mut db.session.tree)?
-        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(segid, 64), pg64.view_of(), mut db.session.tree)?
+        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(segid, cap), pg_col.view_of(), mut db.session.tree)?
         fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(segid, 1), pg1.view_of(), mut db.session.tree)?
 
         let seg = FtsSeg { segid, pgno_first: 1, pgno_last: 1, n_pg_tombstone: n_pg }
         let tc = fts_tomb_cache_new(seg)
         let base: u64 = 100
         let ret: u64 = base
-        let elem = std.mem.size_of<Option<FtsTombSlot>>()
-        let .Some(slot_bytes) = vec_grow_delta_bytes(0, 0, FTS_TOMB_CACHE_SLOTS, elem) else { fail Error.Corrupt }
 
-        assert fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, 20_000, mut ret, mut dec)?
-        assert !fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, 40_000, mut ret, mut dec)?
-        assert tc.slots.len() == FTS_TOMB_CACHE_SLOTS
+        assert fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, n_pg.to_i64(), mut ret, mut dec)?
+        assert !fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, (n_pg * 2).to_i64(), mut ret, mut dec)?
+        assert tc.slots.len() == cap
+        let slot_bytes = vec_alloc_bytes(tc.slots.cap(), elem)
         assert tc.retained == slot_bytes + pg0.len()
         assert ret == base + tc.retained
 
@@ -780,29 +801,29 @@ test "FTS5 FtsTombCache bounds slots, reads past write cap, and refunds on evict
         assert tc.retained == slot_bytes + pg0.len() + pg1.len()
         assert ret == base + tc.retained
 
-        // Colliding ipg=64 (64 % 64 == 0) evicts pg0 (136 B) and charges pg64 (200 B).
-        assert fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, 64, mut ret, mut dec)?
-        assert !fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, 20_064, mut ret, mut dec)?
-        assert tc.retained == slot_bytes + pg64.len() + pg1.len()
+        // Colliding ipg=cap (cap % cap == 0) evicts pg0 (136 B) and charges pg_col (200 B).
+        assert fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, cap.to_i64(), mut ret, mut dec)?
+        assert !fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, (n_pg + cap).to_i64(), mut ret, mut dec)?
+        assert tc.retained == slot_bytes + pg_col.len() + pg1.len()
         assert ret == base + tc.retained
 
-        // Reloading pg0 after eviction works and refunds pg64.
-        assert fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, 20_000, mut ret, mut dec)?
+        // Reloading pg0 after eviction works and refunds pg_col.
+        assert fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, n_pg.to_i64(), mut ret, mut dec)?
         assert tc.retained == slot_bytes + pg0.len() + pg1.len()
         assert ret == base + tc.retained
 
-        // Missing colliding ipg=128 evicts and refunds pg0 before returning Corrupt.
-        assert (try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, 128, mut ret, mut dec)) is .Err(.Corrupt)
+        // Missing colliding ipg=2*cap evicts and refunds pg0 before returning Corrupt.
+        assert (try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, (cap * 2).to_i64(), mut ret, mut dec)) is .Err(.Corrupt)
         assert tc.slots[0] is .None
         assert tc.retained == slot_bytes + pg1.len()
         assert ret == base + tc.retained
 
         // Over-budget colliding load evicts pg1 and leaves retained consistent on ResourceLimit.
-        let pg65 = Vec.filled(8 + 64 * 4, 0u8)
-        pg65[0] = 4u8
-        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(segid, 65), pg65.view_of(), mut db.session.tree)?
+        let pg_big = Vec.filled(8 + 64 * 4, 0u8)
+        pg_big[0] = 4u8
+        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(segid, cap + 1), pg_big.view_of(), mut db.session.tree)?
         let tight = MAX_RETAINED
-        assert (try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, 65, mut tight, mut dec)) is .Err(.ResourceLimit)
+        assert (try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, (cap + 1).to_i64(), mut tight, mut dec)) is .Err(.ResourceLimit)
         assert tc.slots[1] is .None
         assert tc.retained == slot_bytes
         assert tight == MAX_RETAINED - pg1.len()
@@ -830,7 +851,7 @@ test "FTS5 FtsTombCache bounds slots, reads past write cap, and refunds on evict
         let tc_max = fts_tomb_cache_new(FtsSeg { segid: 79, pgno_first: 1, pgno_last: 1, n_pg_tombstone: max_pg })
         let r_max: u64 = 0
         assert fts_tomb_is_deleted(mut db.session.pager, sh, mut tc_max, (max_pg - 1).to_i64(), mut r_max, mut dec)?
-        assert tc_max.slots.len() == FTS_TOMB_CACHE_SLOTS
+        assert tc_max.slots.len() == cap
 
         let tc_bad = fts_tomb_cache_new(FtsSeg { segid: 79, pgno_first: 1, pgno_last: 1, n_pg_tombstone: max_pg + 1 })
         let r_bad: u64 = 0
@@ -840,14 +861,17 @@ test "FTS5 FtsTombCache bounds slots, reads past write cap, and refunds on evict
 }
 
 test "FTS5 scan_poslist counts columns directly and streaming lookup merges segments" {
-    // 100 occurrences in column 0 charge 16 B (one Bm25ColumnCount), not 800 B, and
-    // appending a second document starting in column 0 does not merge into the prior run.
+    // 100 occurrences in column 0 push one Bm25ColumnCount (charging only backing growth, << 800 B),
+    // and appending a second document starting in column 0 does not merge into the prior run.
+    let cc_sz = std.mem.size_of<Bm25ColumnCount>()
     let rep = Vec.filled(100, 3u8)
     let ret: u64 = 0
     let pos: Vec<u64> = []
     let counts: Vec<Bm25ColumnCount> = [Bm25ColumnCount { count: 9, column: 0 }]
+    let cap0 = counts.cap()
     assert scan_poslist(rep.view_of(), .None, .ColumnCounts, mut ret, mut pos, mut counts)?
-    assert ret == 16
+    assert ret == vec_cap_delta(cap0, counts.cap(), cc_sz)
+    assert ret < 128
     assert pos.len() == 0
     assert counts.len() == 2
     assert counts[0].count == 9
@@ -859,7 +883,7 @@ test "FTS5 scan_poslist counts columns directly and streaming lookup merges segm
     let fc: Vec<Bm25ColumnCount> = []
     let fr: u64 = 0
     assert scan_poslist(multi[..], .Some(2u32), .ColumnCounts, mut fr, mut pos, mut fc)?
-    assert fr == 16
+    assert fr == vec_alloc_bytes(fc.cap(), cc_sz)
     assert fc.len() == 1
     assert fc[0].column == 2
     assert fc[0].count == 4
@@ -930,7 +954,7 @@ test "FTS5 scan_poslist counts columns directly and streaming lookup merges segm
         assert e_bm.counts[0].count == 1
         assert e_bm.counts[1].column == 1
         assert e_bm.counts[1].count == 1
-        assert e_bytes == 64 + 24 + 2 * 16
+        assert e_bytes == bm25_phrase_cap_bytes(e_bm.docs, e_bm.counts)
 
         // Disjoint prev_ids exits empty; col >= ncols fails Corrupt.
         let (d_ids, _, d_bytes) = lookup_token_bm25(mut db.session.pager, sh, segs.view_of(), .Exact(alpha_k[..]), .None, .Some([0i64]), 2, 1, 0, mut dec)?
@@ -957,7 +981,109 @@ test "FTS5 scan_poslist counts columns directly and streaming lookup merges segm
         assert n_bm.counts.len() == 1
         assert n_bm.counts[0].column == 1
         assert n_bm.counts[0].count == 500
-        assert n_bytes == 64 + 24 + 16
+        assert n_bytes == bm25_phrase_cap_bytes(n_bm.docs, n_bm.counts)
         assert (try fts_lookup_token(mut db.session.pager, sh, segs.view_of(), .Exact(needle_k[..]), .None, .Positions, MAX_RETAINED - 3_500, mut dec)) is .Err(.ResourceLimit)
+
+        // Vector growth boundary (4 -> 8 slots): length-only budget for 5 docs must fail before
+        // allocating 8-slot backing buffers; exact capacity budget succeeds.
+        bm25_exec_all(mut db, [
+            "CREATE VIRTUAL TABLE fg USING fts5(body);",
+            "INSERT INTO fg(rowid, body) VALUES (1, 'grow'), (2, 'grow'), (3, 'grow'), (4, 'grow'), (5, 'grow');",
+        ])?
+        let .Some(cat_g) = db.session.catalog else { fail Error.Corrupt }
+        let .Some(fi_g) = cat_g.schema.fts_index("fg") else { fail Error.Corrupt }
+        let sh_g = fts_open_shadows_cat(cat_g, cat_g.schema.fts[fi_g])?
+        let st_g = fts_read_struct(mut db.session.pager, sh_g, mut dec)?
+        let g_segs: Vec<FtsSeg> = [st_g.levels[0].segs[0]]
+        let grow_k: [u8; 5] = [FTS_TERM_PREFIX, 'g', 'r', 'o', 'w']
+        let g_probe = open_token_cursors(mut db.session.pager, sh_g, g_segs.view_of(), .Exact(grow_k[..]), .Keep, 0, mut dec)?
+        let g_cur_b = g_probe.cursor_bytes
+        let (g_ids, g_bm, g_bytes) = lookup_token_bm25(mut db.session.pager, sh_g, g_segs.view_of(), .Exact(grow_k[..]), .None, .None, 1, 1, 0, mut dec)?
+        assert g_ids.len() == 5
+        assert g_bm.docs.cap() > 5
+        assert g_bm.counts.cap() > 5
+        assert g_ids.cap() > 5
+        let doc_sz = std.mem.size_of<Bm25Document>()
+        let len_only = 5 * (doc_sz + cc_sz + 8)
+        let cap_need: u64 = 0
+        let p_docs: Vec<Bm25Document> = []
+        let p_cnts: Vec<Bm25ColumnCount> = []
+        let p_ids: Vec<i64> = []
+        for i in 0..5 {
+            let _ = push_charged(mut p_cnts, Bm25ColumnCount { count: 1, column: 0 }, mut cap_need)?
+            let _ = push_charged(mut p_docs, Bm25Document { rowid: i.to_i64(), start: i, end: i + 1 }, mut cap_need)?
+            let _ = push_charged(mut p_ids, i.to_i64(), mut cap_need)?
+        }
+        assert cap_need > len_only
+        assert g_bytes > 5 * (doc_sz + cc_sz)
+        assert g_bytes == vec_alloc_bytes(g_bm.docs.cap(), doc_sz) + vec_alloc_bytes(g_bm.counts.cap(), cc_sz)
+        assert (try lookup_token_bm25(mut db.session.pager, sh_g, g_segs.view_of(), .Exact(grow_k[..]), .None, .None, 1, 1, MAX_RETAINED - (g_cur_b + len_only), mut dec)) is .Err(.ResourceLimit)
+        assert (try lookup_token_bm25(mut db.session.pager, sh_g, g_segs.view_of(), .Exact(grow_k[..]), .None, .None, 1, 1, MAX_RETAINED - (g_cur_b + cap_need - 1), mut dec)) is .Err(.ResourceLimit)
+        let (g_ok, _, _) = lookup_token_bm25(mut db.session.pager, sh_g, g_segs.view_of(), .Exact(grow_k[..]), .None, .None, 1, 1, MAX_RETAINED - (g_cur_b + cap_need), mut dec)?
+        assert g_ok.len() == 5
+
+        // Min-heap merge across 66 uncompacted segments (64 disjoint + delete + update override)
+        // and prefix SkipTerm across many live cursors.
+        bm25_exec_all(mut db, [
+            "CREATE VIRTUAL TABLE fm USING fts5(body);",
+            "BEGIN IMMEDIATE;",
+        ])?
+        let .Some(cat_m) = db.session.catalog else { fail Error.Corrupt }
+        let .Some(fi_m) = cat_m.schema.fts_index("fm") else { fail Error.Corrupt }
+        let sh_m = fts_open_shadows_cat(cat_m, cat_m.schema.fts[fi_m])?
+        let tag_k: [u8; 4] = [FTS_TERM_PREFIX, 't', 'a', 'g']
+        let za_k: [u8; 3] = [FTS_TERM_PREFIX, 'z', 'a']
+        let zb_k: [u8; 3] = [FTS_TERM_PREFIX, 'z', 'b']
+        let m_oldest: Vec<FtsSeg> = []
+        for i in 0..64 {
+            let sid = i + 1
+            let rid = (64 - i).to_i64()
+            let pb = fts_pb_new(sid, 1024)
+            fts_pb_begin_term(mut db.session.pager, sh_m, mut pb, tag_k[..], rid, 2, mut db.session.tree)?
+            fts_pb_push_posting(mut db.session.pager, sh_m, mut pb, true, rid, 0, false, [2u8], mut db.session.tree)?
+            let zk = if rid % 2 == 0 { za_k[..] } else { zb_k[..] }
+            fts_pb_begin_term(mut db.session.pager, sh_m, mut pb, zk, rid, 2, mut db.session.tree)?
+            fts_pb_push_posting(mut db.session.pager, sh_m, mut pb, true, rid, 0, false, [3u8], mut db.session.tree)?
+            fts_pb_flush(mut db.session.pager, sh_m, mut pb, false, mut db.session.tree)?
+            m_oldest.push(FtsSeg { segid: sid, pgno_first: 1, pgno_last: pb.pgno - 1 })
+        }
+        // Segment 65 deletes rowids 1 and 64; segment 66 overrides rowid 2 with 2 'tag' hits.
+        let pb_del = fts_pb_new(65, 1024)
+        fts_pb_begin_term(mut db.session.pager, sh_m, mut pb_del, tag_k[..], 1, 1, mut db.session.tree)?
+        fts_pb_push_posting(mut db.session.pager, sh_m, mut pb_del, true, 1, 0, true, [], mut db.session.tree)?
+        fts_pb_push_posting(mut db.session.pager, sh_m, mut pb_del, false, 64, 1, true, [], mut db.session.tree)?
+        fts_pb_begin_term(mut db.session.pager, sh_m, mut pb_del, za_k[..], 64, 1, mut db.session.tree)?
+        fts_pb_push_posting(mut db.session.pager, sh_m, mut pb_del, true, 64, 0, true, [], mut db.session.tree)?
+        fts_pb_begin_term(mut db.session.pager, sh_m, mut pb_del, zb_k[..], 1, 1, mut db.session.tree)?
+        fts_pb_push_posting(mut db.session.pager, sh_m, mut pb_del, true, 1, 0, true, [], mut db.session.tree)?
+        fts_pb_flush(mut db.session.pager, sh_m, mut pb_del, false, mut db.session.tree)?
+        m_oldest.push(FtsSeg { segid: 65, pgno_first: 1, pgno_last: pb_del.pgno - 1 })
+        let pb_upd = fts_pb_new(66, 1024)
+        fts_pb_begin_term(mut db.session.pager, sh_m, mut pb_upd, tag_k[..], 2, 5, mut db.session.tree)?
+        fts_pb_push_posting(mut db.session.pager, sh_m, mut pb_upd, true, 2, 0, true, [2u8, 3u8], mut db.session.tree)?
+        fts_pb_begin_term(mut db.session.pager, sh_m, mut pb_upd, za_k[..], 2, 3, mut db.session.tree)?
+        fts_pb_push_posting(mut db.session.pager, sh_m, mut pb_upd, true, 2, 0, true, [4u8], mut db.session.tree)?
+        fts_pb_flush(mut db.session.pager, sh_m, mut pb_upd, false, mut db.session.tree)?
+        m_oldest.push(FtsSeg { segid: 66, pgno_first: 1, pgno_last: pb_upd.pgno - 1 })
+        let m_segs: Vec<FtsSeg> = []
+        let mk = m_oldest.len()
+        while mk > 0 {
+            mk -= 1
+            m_segs.push(m_oldest[mk])
+        }
+        assert m_segs.len() == 66
+        let (m_ids, m_bm, _) = lookup_token_bm25(mut db.session.pager, sh_m, m_segs.view_of(), .Exact(tag_k[..]), .None, .None, 1, 1, 0, mut dec)?
+        assert m_ids.len() == 62
+        for i in 0..62 { assert m_ids[i] == (i + 2).to_i64() }
+        assert m_bm.n_hit == 62
+        assert m_bm.counts[0].count == 2
+        let (m_hits, _) = fts_lookup_token(mut db.session.pager, sh_m, m_segs.view_of(), .Exact(tag_k[..]), .None, .Rowids, 0, mut dec)?
+        assert m_hits.len() == 62
+        assert m_hits[0].rowid == 2
+        assert m_hits[61].rowid == 63
+        let z_k: [u8; 2] = [FTS_TERM_PREFIX, 'z']
+        let z_top = lookup_token_bounded(mut db.session.pager, sh_m, m_segs.view_of(), .Prefix(z_k[..]), .None, [], 3, 0, mut dec)?
+        assert z_top == [2i64, 3i64, 4i64]
+        let _ = db.exec("ROLLBACK;")?
     }
 }
