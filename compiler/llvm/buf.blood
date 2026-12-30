@@ -51,8 +51,7 @@ priv fn buf_place_is_non_empty(c: FnCtx, m: BirModule, memo: EmitMemo, place: Bi
 /// `llvm_unit_rt_tests.blood` and are not emitted in production builds; `extern` C callees receiving
 /// writable `Bytes`/`Vec` struct pointers (via `CParam.StructPtr`) must uphold
 /// `len <= cap < CAP_LIMIT`, or `cap == 0` with `len < CAP_LIMIT` for non-empty static buffers
-/// (production `CCall` epilogues check only appended `StringPool` UTF-8 in
-/// `c_validate_strpools`, not buffer capacities).
+/// (production `CCall` epilogues do not check buffer capacities).
 ///
 /// Attached as `!range` + `!noundef` metadata on verified-live scalar `i64` length loads (never
 /// inside `buf_handle_load` itself, cleanup ops such as `BufDropFrom`, or FFI marshaling), gated

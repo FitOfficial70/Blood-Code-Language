@@ -84,7 +84,7 @@ priv fn c_target_int_ty_ok(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32
 priv enum CStructAccess { Read, Write, ExternOutSink }
 
 /// Out-sink records that `extern` calls (never callbacks or `StructVal`) may pass as
-/// `CParam.StructPtr { writable: true, nullable: false }`: `Bytes`, `StringPool`, and
+/// `CParam.StructPtr { writable: true, nullable: false }`: `Bytes` and
 /// single-field `buf<T>` list wrappers (`std.Vec<T>`) with writable-flat `T`, matching
 /// `compiler/check/foreign/types.blood` and `compiler/codegen/c_ffi.blood`.
 priv fn c_extern_sink_struct(
@@ -99,13 +99,6 @@ priv fn c_extern_sink_struct(
             if compiler.is_std_box_struct(s.fields, s.field_ranges, m.types) { return false }
             let seen = Map.new<u64, u32>()
             c_flat_elem_ok(m, abi, elem, true, 0u32, concrete, mut seen)
-        }
-        .Struct { def } => match compiler.memo_struct_row(abi, def) {
-            .None => !concrete
-            .Some(si) => {
-                let inner = m.structs[si.to_u64()]
-                !inner.linear && compiler.is_bytes_struct(m, inner)
-            }
         }
         _ => false
     }
