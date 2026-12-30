@@ -390,7 +390,7 @@ priv fn lint_parsed_snippet(
     lint(LintSubject.parsed(full, vis, pres.draft.def, Option<blood.Presentation>.Some(pres.presentation)), cfg)
 }
 
-test "lint BoolParamFlag: flags public fn with 2+ bool params and ignores 1 bool or priv fn" {
+test "lint BoolParamFlag: flags pub/priv fns and service/trait ops, splits read vs mut, skips tests and C ABI" {
     let bad = lint_checked_snippet(
         "namespace demo; fn open_file(path: str, create: bool, truncate: bool) -> u64 { if create && truncate { 1 } else { 0 } }",
         0,
@@ -398,9 +398,10 @@ test "lint BoolParamFlag: flags public fn with 2+ bool params and ignores 1 bool
     )?
     assert LintReport.count_rule(bad, RuleId.BoolParamFlag) == 1
     assert bad.findings[0].severity.eq(Severity.Advice)
-    assert bad.findings[0].message.contains("bare `fn` without `priv` is public API")
+    assert !bad.findings[0].message.contains("bare `fn`")
+    assert !bad.findings[0].message.contains("public function")
     assert bad.findings[0].suggestion is Option.Some(hint)
-        && hint.contains("`priv fn`")
+        && !hint.contains("priv fn")
         && hint.contains("struct")
         && hint.contains("enum")
 
@@ -410,30 +411,68 @@ test "lint BoolParamFlag: flags public fn with 2+ bool params and ignores 1 bool
                 if create && truncate { 1 } else { 0 } }"),
         ("one_bool", 0u32, 0u64,
             "namespace demo; fn open_file(path: str, create: bool) -> u64 { if create { 1 } else { 0 } }"),
-        ("priv_two", 0u32, 0u64, "namespace demo; priv fn helper(a: bool, b: bool) -> bool { a && b }"),
+        ("priv_two", 0u32, 1u64, "namespace demo; priv fn helper(a: bool, b: bool) -> bool { a && b }"),
+        ("one_read_one_mut", 0u32, 0u64, "namespace demo; pub fn flip(flag: bool, mut out: bool) { out = flag }"),
+        ("two_mut", 0u32, 1u64, "namespace demo; pub fn swap_flags(mut a: bool, mut b: bool) { let t = a; a = b; b = t }"),
+        ("two_read_two_mut", 0u32, 1u64, "namespace demo; priv fn copy_pair(a: bool, b: bool, mut x: bool, mut y: bool) { x = a; y = b }"),
+        ("export_skip", 0u32, 0u64, "namespace demo; @export(\"demo_open\") pub fn c_open(a: bool, b: bool) -> bool { a && b }"),
+        ("c_fn_skip", 0u32, 0u64, "namespace demo; @c_fn(\"demo_cb\") priv fn c_cb(a: bool, b: bool) -> bool { a && b }"),
     ])?
 
-    // Free functions scope `priv fn` to the same namespace; companion methods warn that `priv fn`
-    // is file-local and point cross-file same-namespace helpers at a free `priv fn`.
-    let hint_cases = [
-        ("namespace demo; fn open_file(a: bool, b: bool) -> bool { a && b }", 0u32, false),
-        ("namespace r1; struct Boxed { a: bool, b: bool } fn Boxed.set_flags(mut x: Boxed, reads: bool, writes: bool) { x.a = reads; x.b = writes }", 1u32, true),
-        ("namespace r1; struct Boxed { a: bool } fn r1.Boxed.set_flags(x: Boxed, a: bool, b: bool) -> bool { x.a && a && b }", 1u32, true),
-    ]
-    for (src, idx, is_method) in hint_cases {
-        let rep = lint_checked_snippet(src, idx, LintConfig.empty())?
-        assert rep.findings.len() == 1 && rep.findings[0].rule is RuleId.BoolParamFlag
-        let .Some(h) = rep.findings[0].suggestion else { assert false; return }
-        assert h.contains("struct") && h.contains("enum")
-        if is_method {
-            assert h.contains("free `priv fn`") && h.contains("file-local") && !h.contains("mark a")
-        } else {
-            assert h.contains("same-namespace internal helper `priv fn`") && !h.contains("file-local")
-        }
-    }
+    let both = lint_checked_snippet(
+        "namespace demo; priv fn copy_pair(a: bool, b: bool, mut x: bool, mut y: bool) { x = a; y = b }",
+        0,
+        LintConfig.empty(),
+    )?
+    assert both.findings[0].message.contains("2 `bool` and 2 `mut bool`")
+
     let priv_method_src = "namespace r1; struct Boxed { a: bool }
         priv fn Boxed.set_flags(x: Boxed, a: bool, b: bool) -> bool { x.a && a && b }"
-    assert checked_rule_count(priv_method_src, 1, .BoolParamFlag)? == 0
+    assert checked_rule_count(priv_method_src, 1, .BoolParamFlag)? == 1
+
+    // Parsed-only fallback also separates read and mut bools and skips @export/@c_fn.
+    let parsed_mix = lint(snippet_parsed_subject("namespace demo; priv fn flip(a: bool, mut b: bool) { b = a }", 0)?, LintConfig.empty())
+    assert LintReport.count_rule(parsed_mix, .BoolParamFlag) == 0
+    let parsed_mut = lint(snippet_parsed_subject("namespace demo; priv fn swap(mut a: bool, mut b: bool) {}", 0)?, LintConfig.empty())
+    assert LintReport.count_rule(parsed_mut, .BoolParamFlag) == 1
+    assert parsed_mut.findings[0].message.contains("2 `mut bool`")
+
+    // Service and trait operations (sig-backed and parsed-only, with and without defaults); extern skipped.
+    let svc_src = "namespace demo; pub service Fs { fn ok(a: bool, mut b: bool); fn open(create: bool, trunc: bool); priv fn raw(mut a: bool, mut b: bool); }"
+    let svc_hdr = snippet_subject_as(svc_src, 0, SnippetForm.Header { env: true })?
+    let svc_rcpt = lint_intrinsic(svc_hdr, LintConfig.empty())
+    assert svc_rcpt.complete
+    let svc_checked = LintReport { findings: svc_rcpt.findings }
+    assert LintReport.count_rule(svc_checked, .BoolParamFlag) == 2
+    assert svc_checked.findings[0].site == blood.Site.Decl { part: .Op { index: 1u64 } }
+    assert svc_checked.findings[1].site == blood.Site.Decl { part: .Op { index: 2u64 } }
+    let svc_parsed = lint(snippet_parsed_subject(svc_src, 0)?, LintConfig.empty())
+    assert LintReport.count_rule(svc_parsed, .BoolParamFlag) == 2
+
+    let trait_src = "namespace demo; pub trait Codec { fn encode(x: Self, a: bool, b: bool) -> bool { a && b } fn one(x: Self, a: bool) -> bool; }"
+    let trait_surf = blood.parse(trait_src)?
+    let trait_pres = blood.resolve.resolve_presented(trait_surf, 0u32, sd_service_names(trait_surf, 0u32))?
+    let trait_sig = blood.check.sig_of(trait_pres.draft.def, blood.Sigs.empty())?
+    let trait_sub = LintSubject { sig: .Some(trait_sig), ..LintSubject.parsed("demo.Codec", .Public, trait_pres.draft.def, .Some(trait_pres.presentation)) }
+    let trait_checked = lint(trait_sub, LintConfig.empty())
+    assert LintReport.count_rule(trait_checked, .BoolParamFlag) == 1
+    assert trait_checked.findings[0].site == blood.Site.Decl { part: .Op { index: 0u64 } }
+
+    let ext_src = "namespace rawffi; pub extern service Raw { fn open(a: bool, b: bool) -> i32 = \"raw_open\"; }"
+    assert LintReport.count_rule(lint(snippet_parsed_subject(ext_src, 0)?, LintConfig.empty()), .BoolParamFlag) == 0
+    let ext_hdr = snippet_subject_as(ext_src, 0, SnippetForm.Header { env: true })?
+    assert LintReport.count_rule(lint(ext_hdr, LintConfig.empty()), .BoolParamFlag) == 0
+
+    // Intrinsics (no body) and test files are skipped.
+    let intr_base = snippet_parsed_subject("namespace std; pub fn pair_bool(a: bool, b: bool) -> bool { a && b }", 0)?
+    let blood.DefKind.Fn { func: intr_fn } = intr_base.def.kind else { assert false; return }
+    let intr_def = blood.Def { kind: .Fn { func: blood.DefFn { intrinsic: .Some("stub"), ..intr_fn } }, ..intr_base.def }
+    let intr_sub = LintSubject { def: intr_def, ..intr_base }
+    assert LintReport.count_rule(lint(intr_sub, LintConfig.empty()), .BoolParamFlag) == 0
+    let test_sub = LintSubject { path: "pkg/demo/open_tests.blood", ..snippet_parsed_subject("namespace demo; pub fn open(a: bool, b: bool) -> bool { a && b }", 0)? }
+    assert LintReport.count_rule(lint(test_sub, LintConfig.empty()), .BoolParamFlag) == 0
+    let test_svc = LintSubject { path: "pkg/demo/open_tests.blood", ..snippet_parsed_subject(svc_src, 0)? }
+    assert LintReport.count_rule(lint(test_svc, LintConfig.empty()), .BoolParamFlag) == 0
 }
 
 test "lint UnusedLocal: catches unread non-underscore locals and allows read or underscore bindings" {
