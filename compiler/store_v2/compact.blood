@@ -225,11 +225,17 @@ priv fn admit_genesis(mut dest: Forest, raw: [u8]) fails { DiskFault } {
 /// stream the replacement pack into an exclusive synced sibling temp file under
 /// the shared lock. An automatic checkpoint includes the proposed publication in
 /// memory: exactly one HEAD rename decides both effects, even for a lost ack.
-/// On `gen > 0`, `live.audit` attaches `$dir/backing` into `Forest.backing` so
-/// untouched pinned bytes remain external and are not copied into `objects.<inc>`.
-/// Newly staged objects use `Forest.stage_at` (after verifying their digest) so
-/// they deduplicate only against local `objects`, matching `Session.audit` and
-/// non-compacting `publish` even when a digest matches an attached backing range.
+/// On `gen > 0`, [[audit_session]] runs with `AuditBacking.SealedIndex` while
+/// holding the shared lock: a private `$dir/backing` is verified in full and
+/// attached into `Forest.backing`, while a sealed `$dir/backing.seal` checks
+/// `backing.pack`'s header/footer and `genesis.k2` index (reusing
+/// `s.std_backing_index` only when [[std_backing_index_matches]] holds) and
+/// reads only demanded mixed-pair or index frames into an ephemeral side map.
+/// In both cases untouched pinned bytes remain external and are never copied
+/// into `objects.<inc>`. Newly staged objects use `Forest.stage_at` (after
+/// verifying their digest) so they deduplicate only against local `objects`,
+/// matching `Session.audit` and non-compacting `publish` even when a digest
+/// matches an attached backing range.
 priv fn stage_checkpoint(
     s: Session, publish: bool, outer: Option<std.sys.FileId>, mut cuts: Cuts,
 ) -> StagedCheckpoint needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
@@ -240,7 +246,11 @@ priv fn stage_checkpoint(
     let .Some(format) = next_incarnation(prior.format) else { fail DiskFault.Limit }
     let ledger = std.bytes.Bytes.new()
     let live = session_at(s.dir, prior, false, s.std_backing_dir, mut ledger)?
-    live.audit()?
+    if s.std_backing_index is .Some(g) {
+        audit_session(mut live, .SharedHeld, .SealedIndex, .Some(g))?
+    } else {
+        audit_session(mut live, .SharedHeld, .SealedIndex)?
+    }
     let owner = prior
     if publish {
         if prior.fence.generation.value == 0 && s.store.pages.std_prefix is .Some(g) {

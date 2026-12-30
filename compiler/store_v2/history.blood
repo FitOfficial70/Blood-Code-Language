@@ -347,20 +347,54 @@ priv struct ScrubKey {
     priv route: u64
 }
 
+/// Confirm `h` has a valid slot in `g`, failing `Demand { address: h, damaged: false }` on a miss
+/// and propagating `damaged: true` on a malformed slot or table.
+priv fn require_sealed_slot(g: StdIndex, h: blood_core.ContentDigest) fails { Demand } {
+    if std_index_slot(g, g.stamp.len, h)? is .None {
+        fail Demand { address: h }
+    }
+}
+
+/// Decode `h` preferring local `f.objects`, then the caller's ephemeral `sealed_pages` side map
+/// (so sealed backing pages fetched for mixed pairs never enter `f.objects`), and finally
+/// `f.bytes(h)` (which covers attached backing or raises `Demand`).
+priv fn scrub_unpack<T: bind.Pack>(
+    f: Forest,
+    h: blood_core.ContentDigest,
+    sealed_pages: Option<view Map<blood_core.ContentDigest, Vec<u8>>>,
+) -> T fails { Demand } {
+    if f.objects.get_view(h) is .Some(raw) { return unpack<T>(raw.view_of())? }
+    if sealed_pages is .Some(extra) {
+        if extra.get_view(h) is .Some(raw) { return unpack<T>(raw.view_of())? }
+    }
+    unpack<T>(f.bytes(h)?)?
+}
+
 /// Every tree one revision names: both image halves, the assets, the index
-/// record and all six index trees.
+/// record and all six index trees. When `sealed` is `.Some`, non-local subtrees
+/// and leaf blobs present in `sealed` are accepted without reading their bytes;
+/// a sealed `at.indexes` or the sealed half of a mixed local/sealed pair is
+/// read from `sealed_pages` (or demanded for the caller to fetch).
 priv fn scrub_snapshot(
-    f: Forest, at: blood_core.Snapshot, mut seen: Set<ScrubKey>,
+    f: Forest,
+    at: blood_core.Snapshot,
+    mut seen: Set<ScrubKey>,
+    sealed: Option<view StdIndex> = .None,
+    sealed_pages: Option<view Map<blood_core.ContentDigest, Vec<u8>>> = .None,
 ) fails { Demand } {
-    scrub_map(f, at.image.definitions, .Some(at.image.bindings), .Definitions, TREE_DEPTH, 0, mut seen)?
-    scrub_map(f, at.image.assets, .None, .Assets, TREE_DEPTH, 0, mut seen)?
-    let ix = f.indexes(at)?
-    scrub_map(f, ix.names, .None, .Names, TREE_DEPTH, 0, mut seen)?
-    scrub_map(f, ix.candidates, .None, .Candidates, TREE_DEPTH, 0, mut seen)?
-    scrub_map(f, ix.references, .None, .References, TREE_DEPTH, 0, mut seen)?
-    scrub_map(f, ix.retired, .None, .Retired, TREE_DEPTH, 0, mut seen)?
-    scrub_map(f, ix.asset_paths, .None, .Paths, TREE_DEPTH, 0, mut seen)?
-    scrub_map(f, ix.members, .None, .Members, TREE_DEPTH, 0, mut seen)?
+    scrub_map(f, at.image.definitions, .Some(at.image.bindings), .Definitions, TREE_DEPTH, 0, mut seen, sealed, sealed_pages)?
+    scrub_map(f, at.image.assets, .None, .Assets, TREE_DEPTH, 0, mut seen, sealed, sealed_pages)?
+    let ix = if !at.indexes.is_zero() && sealed is .Some(_) && !f.objects.contains(at.indexes) {
+        scrub_unpack<Indexes>(f, at.indexes, sealed_pages)?
+    } else {
+        f.indexes(at)?
+    }
+    scrub_map(f, ix.names, .None, .Names, TREE_DEPTH, 0, mut seen, sealed, sealed_pages)?
+    scrub_map(f, ix.candidates, .None, .Candidates, TREE_DEPTH, 0, mut seen, sealed, sealed_pages)?
+    scrub_map(f, ix.references, .None, .References, TREE_DEPTH, 0, mut seen, sealed, sealed_pages)?
+    scrub_map(f, ix.retired, .None, .Retired, TREE_DEPTH, 0, mut seen, sealed, sealed_pages)?
+    scrub_map(f, ix.asset_paths, .None, .Paths, TREE_DEPTH, 0, mut seen, sealed, sealed_pages)?
+    scrub_map(f, ix.members, .None, .Members, TREE_DEPTH, 0, mut seen, sealed, sealed_pages)?
 }
 
 /// True when leaf `rows[i]` is strictly ordered after `rows[i - 1]` and routes to `routed`.
@@ -394,19 +428,37 @@ priv fn scrub_asset_leaf_blobs(row: Cell) -> Option<(blood_core.ContentDigest, b
 priv fn scrub_map(
     f: Forest, root: blood_core.ContentDigest, bindings: Option<blood_core.ContentDigest>,
     kind: ScrubKind, depth: u64, routed: u64, mut seen: Set<ScrubKey>,
+    sealed: Option<view StdIndex> = .None,
+    sealed_pages: Option<view Map<blood_core.ContentDigest, Vec<u8>>> = .None,
 ) fails { Demand } {
     if kind is .Definitions && bindings is .None { fail damaged() }
     if root.is_zero() {
         if bindings is .Some(h) && !h.is_zero() { fail damaged() }
         return
     }
-    if !seen.insert(ScrubKey { page: root, paired: bindings ?? blood_core.ContentDigest.zero(), kind, depth, route: routed }) { return }
+    if bindings is .Some(h) && h.is_zero() { fail damaged() }
+    // Insert into `seen` only after validation completes so a caller retrying
+    // after satisfying a `Demand` never skips a partially checked node.
+    let key = ScrubKey { page: root, paired: bindings ?? blood_core.ContentDigest.zero(), kind, depth, route: routed }
+    if seen.contains(key) { return }
+    if sealed is .Some(g) && !f.objects.contains(root) {
+        let paired_local = match bindings {
+            .Some(b) => f.objects.contains(b)
+            .None => false
+        }
+        if !paired_local {
+            require_sealed_slot(g, root)?
+            if bindings is .Some(b) { require_sealed_slot(g, b)? }
+            let _ = seen.insert(move key)
+            return
+        }
+    }
     if depth > 0 {
-        let links = unpack<Vec<Link>>(f.bytes(root)?)?
+        let links = scrub_unpack<Vec<Link>>(f, root, sealed_pages)?
         // A writer prunes an emptied subtree to a zero root and drops its link
         // (`Forest.seal`, `patch_dir`): an empty page or a zero link is damage.
         if !dir_link_count_ok(links.len()) { fail damaged() }
-        let other: Vec<Link> = if bindings is .Some(h) { unpack<Vec<Link>>(f.bytes(h)?)? } else { [] }
+        let other: Vec<Link> = if bindings is .Some(h) { scrub_unpack<Vec<Link>>(f, h, sealed_pages)? } else { [] }
         if bindings is .Some(_) && links.len() != other.len() { fail damaged() }
         let prev = 0u64
         for i in 0..links.len() {
@@ -418,13 +470,14 @@ priv fn scrub_map(
                 if other[i].slot != link.slot || other[i].address.is_zero() { fail damaged() }
                 paired = .Some(other[i].address)
             }
-            scrub_map(f, link.address, paired, kind, depth - 1, routed * DIR_FANOUT + link.slot, mut seen)?
+            scrub_map(f, link.address, paired, kind, depth - 1, routed * DIR_FANOUT + link.slot, mut seen, sealed, sealed_pages)?
         }
+        let _ = seen.insert(move key)
         return
     }
-    let rows = unpack<Vec<Cell>>(f.bytes(root)?)?
+    let rows = scrub_unpack<Vec<Cell>>(f, root, sealed_pages)?
     if rows.len() == 0 { fail damaged() }
-    let meta: Vec<Cell> = if bindings is .Some(h) { unpack<Vec<Cell>>(f.bytes(h)?)? } else { [] }
+    let meta: Vec<Cell> = if bindings is .Some(h) { scrub_unpack<Vec<Cell>>(f, h, sealed_pages)? } else { [] }
     if bindings is .Some(_) && rows.len() != meta.len() { fail damaged() }
     for i in 0..rows.len() {
         let row = rows[i]
@@ -432,12 +485,24 @@ priv fn scrub_map(
         match kind {
             .Definitions => {
                 let blob = scrub_def_leaf_blob(row, meta[i]) ?? fail damaged()
-                let _ = unpack<blood_core.DefContent>(f.bytes(blob)?)?
+                if sealed is .Some(g) && !f.objects.contains(blob) {
+                    require_sealed_slot(g, blob)?
+                } else {
+                    let _ = unpack<blood_core.DefContent>(f.bytes(blob)?)?
+                }
             }
             .Assets => {
                 let (blob, spec_id) = scrub_asset_leaf_blobs(row) ?? fail damaged()
-                let _ = f.bytes(blob)?
-                let _ = f.bytes(spec_id)?
+                if sealed is .Some(g) && !f.objects.contains(blob) {
+                    require_sealed_slot(g, blob)?
+                } else {
+                    let _ = f.bytes(blob)?
+                }
+                if sealed is .Some(g) && !f.objects.contains(spec_id) {
+                    require_sealed_slot(g, spec_id)?
+                } else {
+                    let _ = f.bytes(spec_id)?
+                }
             }
             .Names => {
                 let _ = unpack<blood_core.ContentDigest>(row.key)?
@@ -466,4 +531,5 @@ priv fn scrub_map(
             }
         }
     }
+    let _ = seen.insert(move key)
 }

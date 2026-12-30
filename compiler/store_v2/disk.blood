@@ -236,9 +236,131 @@ priv enum AuditLock {
     SharedHeld
 }
 
+@derive(Copy, Eq)
+priv enum AuditBacking {
+    /// Read and hash the entire backing pack (used by `Session.audit` and `BackingVerify.Audit`).
+    Full
+    /// For a sealed `backing.seal` pin, authenticate `backing.pack`'s header/footer and
+    /// `genesis.k2` index and fetch only demanded mixed-pair or index frames; private
+    /// `$dir/backing` pins still read and verify the full pack.
+    SealedIndex
+}
+
+priv enum OpenedAuditBacking {
+    Absent
+    Resident(Vec<u8>, Map<blood_core.ContentDigest, (u64, u64)>)
+    Sealed { fd: std.os.Fd, stamp: std.sys.Stat, loaded: Option<StdIndex> }
+}
+
+priv fn open_audit_backing(
+    dir: str,
+    std_backing_dir: Option<str>,
+    mode: AuditBacking,
+    cached_std_index: Option<view StdIndex>,
+) -> OpenedAuditBacking needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if mode is .Full {
+        return match read_backing_pack(dir, std_backing_dir)? {
+            .Some((bytes, index)) => .Resident(move bytes, move index)
+            .None => .Absent
+        }
+    }
+    match open_backing_pin(dir)? {
+        .Absent => .Absent
+        .Local(fd, before) => {
+            let (bytes, index) = read_backing_pack_fd(move fd, .Some(before))?
+            .Resident(move bytes, move index)
+        }
+        .Sealed(rec) => {
+            let .Some(root) = std_backing_dir else { fail DiskFault.Unavailable }
+            if root == "" { fail DiskFault.Unavailable }
+            // `.VerifyPack` only runs when `meta.seal != rec.seal`, preserving exact
+            // dual-header/footer tamper detection on the cold mismatch path at zero
+            // happy-path cost.
+            let (fd, st, meta) = open_sealed_backing_pack(rec, .Some(root.clone()), .VerifyPack)?
+            let pack_path = backing_pack_path(root)
+            let reuse = match cached_std_index {
+                .Some(g) => std_backing_index_matches(g, rec, pack_path, st)
+                .None => false
+            }
+            let loaded: Option<StdIndex> = if reuse {
+                .None
+            } else {
+                let g = {
+                    errdefer std.sys.close_quiet(move fd)
+                    read_sealed_genesis_index(root, rec, st, meta)?
+                }
+                .Some(move g)
+            }
+            .Sealed { fd: move fd, stamp: st, loaded: move loaded }
+        }
+    }
+}
+
+/// Read and digest-verify one demanded frame `h` from a pinned sealed `backing.pack`
+/// into `out` (never into `Forest.objects`). Returns `false` when `h` is absent from `g`.
+priv fn load_sealed_scrub_page(
+    g: StdIndex,
+    fd: std.os.Fd,
+    h: blood_core.ContentDigest,
+    mut out: Map<blood_core.ContentDigest, Vec<u8>>,
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let hit = std_index_slot(g, g.stamp.len, h) ?? fail DiskFault.Corrupt
+    let .Some((frame_at, part_end)) = hit else { return false }
+    let payload = read_std_prefix_frame(fd, frame_at, part_end, g.stamp)?
+    if blood_core.blob_id(payload.view_of()) != h { fail DiskFault.Corrupt }
+    out.insert(h, move payload)
+    true
+}
+
+priv fn sealed_fd_matches_stamp(
+    sealed_fd: Option<std.os.Fd>,
+    st: std.sys.Stat,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match sealed_fd {
+        .Some(bfd) => same_stat_stamp(std.sys.Fs.stat_fd(bfd)?, st)
+        .None => false
+    }
+}
+
+priv fn scrub_audit_history(
+    fresh: Forest,
+    history: [blood_core.Snapshot],
+    dir: str,
+    format: u64,
+    lock_state: AuditLock,
+    sealed: Option<view StdIndex>,
+    sealed_fd: Option<std.os.Fd>,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let seen: Set<ScrubKey> = []
+    let sealed_pages: Map<blood_core.ContentDigest, Vec<u8>> = Map.new()
+    for at in history {
+        loop {
+            let miss: Option<blood_core.ContentDigest> = try {
+                scrub_snapshot(fresh, at, mut seen, sealed, .Some(sealed_pages))?
+                .None
+            } catch {
+                Demand { damaged: true, .. } => fail DiskFault.Corrupt
+                Demand { address, damaged: false } => .Some(address)
+            }
+            let .Some(h) = miss else { break }
+            let loaded = if sealed is .Some(g) && sealed_fd is .Some(bfd) && !sealed_pages.contains(h) {
+                load_sealed_scrub_page(g, bfd, h, mut sealed_pages)?
+            } else {
+                false
+            }
+            if !loaded {
+                if lock_state is .Unlocked { corrupt_or_superseded(dir, format)? }
+                fail DiskFault.Corrupt
+            }
+        }
+    }
+}
+
 priv fn audit_session(
     mut s: Session,
     lock_state: AuditLock,
+    backing_mode: AuditBacking = .Full,
+    cached_std_index: Option<view StdIndex> = .None,
 ) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     s.read_epoch += 1
     let durable_gen = s.anchor.fence.generation.value != 0
@@ -278,14 +400,19 @@ priv fn audit_session(
             start = b.index.at + b.index.len
         }
     }
+    let sealed_fd: Option<std.os.Fd> = .None
+    defer close_backing_fd(move sealed_fd)
+    let sealed_stamp: Option<std.sys.Stat> = .None
+    let sealed_loaded: Option<StdIndex> = .None
+    let sealed_use_cached = false
     if durable_gen {
         let pack_corrupt = false
-        let pack: Option<(Vec<u8>, Map<blood_core.ContentDigest, (u64, u64)>)> = try {
-            read_backing_pack(s.dir, s.std_backing_dir)?
+        let opened: OpenedAuditBacking = try {
+            open_audit_backing(s.dir, s.std_backing_dir, backing_mode, cached_std_index)?
         } catch {
             DiskFault.Corrupt => {
                 pack_corrupt = true
-                .None
+                .Absent
             }
             DiskFault.Unavailable => {
                 if lock_state is .Unlocked { require_incarnation(s.dir, s.anchor.format)? }
@@ -293,13 +420,25 @@ priv fn audit_session(
             }
             _ => ?
         }
-        if pack_corrupt {
-            if lock_state is .Unlocked { corrupt_or_superseded(s.dir, s.anchor.format)? }
-            fail DiskFault.Corrupt
-        }
-        if move pack is .Some((bytes, index)) {
-            if lock_state is .Unlocked { require_incarnation(s.dir, s.anchor.format)? }
-            fresh.attach(move bytes, move index)
+        match move opened {
+            .Absent => {
+                if pack_corrupt {
+                    if lock_state is .Unlocked { corrupt_or_superseded(s.dir, s.anchor.format)? }
+                    fail DiskFault.Corrupt
+                }
+            }
+            .Resident(bytes, index) => {
+                if lock_state is .Unlocked { require_incarnation(s.dir, s.anchor.format)? }
+                fresh.attach(move bytes, move index)
+            }
+            .Sealed { fd: bfd, stamp, loaded } => {
+                let prev = std.mem.replace<Option<std.os.Fd>>(mut sealed_fd, .Some(move bfd))
+                close_backing_fd(move prev)
+                if lock_state is .Unlocked { require_incarnation(s.dir, s.anchor.format)? }
+                sealed_stamp = .Some(stamp)
+                sealed_use_cached = loaded is .None
+                sealed_loaded = move loaded
+            }
         }
     }
     // Verify a lazy genesis prefix before moving `pending` so a corrupt pack fails cleanly.
@@ -309,19 +448,19 @@ priv fn audit_session(
             .None => .None
         }
     } else { .None }
-    let seen: Set<ScrubKey> = []
-    for at in s.store.history()[0..s.history_len] {
-        let scrub_missing = try {
-            scrub_snapshot(fresh, at, mut seen)?
-            false
-        } catch {
-            Demand { damaged: true, .. } => fail DiskFault.Corrupt
-            Demand { damaged: false, .. } => true
+    {
+        let history = s.store.history()[0..s.history_len]
+        if sealed_loaded is .Some(g) {
+            scrub_audit_history(fresh, history, s.dir, s.anchor.format, lock_state, .Some(g), sealed_fd)?
+        } else if sealed_use_cached {
+            scrub_audit_history(fresh, history, s.dir, s.anchor.format, lock_state, cached_std_index, sealed_fd)?
+        } else {
+            scrub_audit_history(fresh, history, s.dir, s.anchor.format, lock_state, .None, sealed_fd)?
         }
-        if scrub_missing {
-            if lock_state is .Unlocked { corrupt_or_superseded(s.dir, s.anchor.format)? }
-            fail DiskFault.Corrupt
-        }
+    }
+    if sealed_stamp is .Some(st) && !sealed_fd_matches_stamp(sealed_fd, st)? {
+        if lock_state is .Unlocked { corrupt_or_superseded(s.dir, s.anchor.format)? }
+        fail DiskFault.Corrupt
     }
     // Deduplicate pending objects only against durable local `fresh.objects`,
     // never against backing, so a backing-only staged blob cannot be dropped
