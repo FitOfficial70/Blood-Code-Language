@@ -894,7 +894,7 @@ priv fn discover_program(
     let root_grants = move checked.root_grants
     let package_cache = move checked.package_cache
     let lock = move checked.lock
-    let pkgs = pkg_table(found, shape.vouched, root_pkg, root_grants, mode)?
+    let pkgs = pkg_table(found, shape.vouched, root_pkg, root_grants, mode, lock.clone())?
     let purpose: LoadPurpose = pkg_resolve_purpose(pkgs, mode)
     if load_purpose_takes_tests(purpose) {
         let rtd: Option<Vec<DepSpec>> = match root_pkg {

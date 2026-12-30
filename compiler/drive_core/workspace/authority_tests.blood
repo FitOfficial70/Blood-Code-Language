@@ -121,3 +121,33 @@ test "depended-on member declaring entry is not a program root and cannot bypass
         PkgFound { dir: "sub", manifest: pkg_decode("Package { name: \"sub\", deps: [Dep { name: \"rootpkg\" }] }\n")? },
     ], "") == [0, 1]
 }
+
+test "pkg_table populates PkgMeta.allow_callbacks from root edges, grants, and lock narrowing" {
+    let ext_dir = ".blood/pkgs/1111111111111111111111111111111111111111111111111111111111111111"
+    let ext_m = pkg_decode("Package { name: \"ext\", ffi: Ffi { symbols: [\"ext_*\"] } }\n")?
+    let dep_base = "Dep { name: \"ext\", source: .Blood, allow_ffi: true"
+    let head = "Package { name: \"app\", entry: \"app.main\", deps: ["
+    let app_yes = pkg_decode("$head$dep_base, allow_callbacks: true }] }\n")?
+    let app_no = pkg_decode("$head$dep_base }] }\n")?
+    let h = "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+    let ld_base = LockedDep { name: "ext", rev: "v1", hash: h, allow_ffi: true }
+    let lk_yes = PackageLock { deps: [LockedDep { allow_callbacks: true, ..ld_base.clone() }] }
+    let lk_no = PackageLock { deps: [LockedDep { allow_callbacks: false, ..ld_base }] }
+    let f_yes: Vec<PkgFound> = [
+        PkgFound { dir: ".", manifest: app_yes.clone() },
+        PkgFound { dir: ext_dir.clone(), manifest: ext_m.clone() },
+    ]
+    let f_no: Vec<PkgFound> = [
+        PkgFound { dir: ".", manifest: app_no.clone() },
+        PkgFound { dir: ext_dir.clone(), manifest: ext_m.clone() },
+    ]
+    let ord = DiscoveryPurpose.Exact(.Ordinary)
+    let t1 = pkg_table(
+        f_yes.clone(), true, .Some(app_yes.clone()), [], ord, .Some(lk_yes.clone()),
+    )?
+    let t2 = pkg_table(f_yes, true, .Some(app_yes), [], ord, .Some(lk_no))?
+    let t3 = pkg_table(f_no, true, .Some(app_no), [], ord, .Some(lk_yes))?
+    assert t1[1].allow_callbacks
+    assert !t2[1].allow_callbacks
+    assert !t3[1].allow_callbacks
+}

@@ -2194,13 +2194,23 @@ test "test_deps cannot widen transitive prod authority and MVS upgrade prunes dr
         // `allow_callbacks`, while the exact same lock/pin with `via: ["pa_ffi", "x"]` is accepted.
         let rpa_ffi = "$root/pa_ffi"
         pf_init_pkg(rpa_ffi, "Package { name: \"pa_ffi\", version: \"1.0.0\", deps: [Dep { name: \"x\", source: .Git { url: \"file://$rx\", rev: \"v1.0.0\" }, allow_ffi: true }] }\n", "namespace pa_ffi\npub fn a() -> u64 { x.v() }\n", "v1.0.0")?
-        let granted_via_deps_text = "Package {\n  name: \"app\"\n  deps: [Dep { name: \"pa_ffi\", source: .Git { url: \"file://$rpa_ffi\", rev: \"v1.0.0\" } }]\n  test_deps: [Dep { name: \"tffi\", source: .Git { url: \"file://$rt_ffi\", rev: \"v1.0.0\" } }]\n  grants: [Grant { via: [\"pa_ffi\", \"x\"], allow_ffi: true, allow_callbacks: [\"x_cb\"] }]\n}\n"
+        let granted_via_deps_text = "Package {\n  name: \"app\"\n  deps: [Dep { "
+        granted_via_deps_text.push("name: \"pa_ffi\", source: .Git { url: \"file://$rpa_ffi\", ")
+        granted_via_deps_text.push("rev: \"v1.0.0\" } }]\n  test_deps: [Dep { ")
+        granted_via_deps_text.push("name: \"tffi\", source: .Git { url: \"file://$rt_ffi\", ")
+        granted_via_deps_text.push("rev: \"v1.0.0\" } }]\n  grants: [Grant { ")
+        granted_via_deps_text.push("via: [\"pa_ffi\", \"x\"], allow_ffi: true, ")
+        granted_via_deps_text.push("allow_exports: [\"x_cb\"] }]\n}\n")
         pf_write("$app/package.blood", granted_via_deps_text)
         let gl = exec_pkg_in(app, PkgRequest.Lock)
         if gl.code != 0u8 { let _ = try std.os.eprint(gl.text) }
         assert gl.code == 0u8
         let cb_lock = blood.drive_core.parse_package_lock(pkg_manifest_text("$app/package.lock")?)?
-        let ffi_deps: Vec<blood.drive_core.LockedDep> = [if d.name == "x" { blood.drive_core.LockedDep { allow_callbacks: [], ..d.clone() } } else { d.clone() } for d in cb_lock.deps]
+        let ffi_deps: Vec<blood.drive_core.LockedDep> = [
+            if d.name == "x" { blood.drive_core.LockedDep { allow_exports: [], ..d.clone() } }
+            else { d.clone() }
+            for d in cb_lock.deps
+        ]
         let ffi_lock = blood.drive_core.PackageLock { deps: ffi_deps }
         let cache_rejected = "dependency pins, capabilities or FFI rejected; run blood pkg fetch"
 
@@ -2217,12 +2227,23 @@ test "test_deps cannot widen transitive prod authority and MVS upgrade prunes dr
         // pick `tffi` and accept `cb_lock` (preventing `pa_ffi` from shadowing it vacuously).
         let granted_cb_via_test = blood.drive_core.PackageManifest {
             grants: [
-                blood.drive_core.Grant { via: ["tffi", "x"], allow_ffi: true, allow_callbacks: ["x_cb"] },
+                blood.drive_core.Grant {
+                    via: ["tffi", "x"], allow_ffi: true, allow_exports: ["x_cb"],
+                },
                 blood.drive_core.Grant { via: ["pa_ffi", "x"], allow_ffi: true },
             ],
             ..granted_via_deps.clone()
         }
-        assert (try { blood.drive_core.pkg_validate_lock(granted_cb_via_test, cb_lock)?; false } catch { blood.drive_core.ManifestError.LockRefused { dep, what } => dep == "x" && what == "callback x_cb beyond its root Grant", _ => ? })
+        let cb_over = try {
+            blood.drive_core.pkg_validate_lock(granted_cb_via_test, cb_lock)?
+            false
+        } catch {
+            blood.drive_core.ManifestError.LockRefused { dep, what } => {
+                dep == "x" && what == "export x_cb beyond its root Grant"
+            }
+            _ => ?,
+        }
+        assert cb_over
         assert pf_cache_error(app, cache, granted_cb_via_test, cb_lock)? == cache_rejected
 
         // Positive control: `via: ["pa_ffi", "x"]` rooted in `deps` accepts both `ffi_lock` and `cb_lock`.
@@ -4855,7 +4876,10 @@ test "transitive Grant refusal names dep, via chain, blake3 hash, ffi summary, a
         let cb_lock = blood.drive_core.PackageLock {
             deps: [
                 blood.drive_core.LockedDep { name: "mid", url: "file://$mid", rev: "v1.0.0", hash: leaf_dep.hash.clone(), deps: ["leaf"] },
-                blood.drive_core.LockedDep { name: "leaf", url: "file://$leaf", rev: "v1.0.0", hash: leaf_dep.hash.clone(), allow_ffi: true, allow_callbacks: ["on_ev"] },
+                blood.drive_core.LockedDep {
+                    name: "leaf", url: "file://$leaf", rev: "v1.0.0",
+                    hash: leaf_dep.hash.clone(), allow_ffi: true, allow_exports: ["on_ev"],
+                },
             ],
         }
         let cb_why: str = try { blood.drive_core.validate_locked_callbacks(cb_root, cb_lock)?; "" } catch {
@@ -4863,7 +4887,9 @@ test "transitive Grant refusal names dep, via chain, blake3 hash, ffi summary, a
             _ => ?
         }
         assert cb_why.contains("leaf") && cb_why.contains("via mid -> leaf") && cb_why.contains(leaf_dep.hash)
-        assert cb_why.contains("Grant { via: [\"mid\", \"leaf\"], allow_ffi: true, allow_callbacks: [\"on_ev\"] }") && !cb_why.contains("pin:")
+        let wg = "Grant { via: [\"mid\", \"leaf\"], allow_ffi: true, allow_exports: [\"on_ev\"] }"
+        assert cb_why.contains(wg)
+        assert !cb_why.contains("pin:")
 
         // Copy-pasting the emitted Grant hint directly unlocks `pkg lock`.
         pf_write("$app/package.blood", "Package { name: \"app\", deps: [$dep_line], grants: [$want_hint] }\n")
@@ -6810,7 +6836,8 @@ test "pkg lock emits one complete Grant hint with allow_callbacks for transitive
         std.sys.Fs.make_dir_all(app)?
         pf_write("$app/main.blood", "namespace app;\npub fn main() -> u64 { cbmid.m() }\n")
         let mid_dep = "Dep { name: \"cbmid\", source: .Git { url: \"file://$repo_mid\", tag: \"v1.0.0\" } }"
-        let want_grant = "Grant { via: [\"cbmid\", \"cbleaf\"], caps: [.Net], allow_ffi: true, allow_callbacks: [\"on_ev\"] }"
+        let want_grant = "Grant { via: [\"cbmid\", \"cbleaf\"], caps: [.Net], "
+        want_grant.push("allow_ffi: true, allow_exports: [\"on_ev\"] }")
 
         // Missing Grant: preserves failure context and emits only the single complete verified Grant.
         pf_write("$app/package.blood", "Package { name: \"app\", deps: [$mid_dep] }\n")
@@ -6846,7 +6873,9 @@ test "pkg lock emits one complete Grant hint with allow_callbacks for transitive
         for d in lock.deps {
             if d.name == "cbleaf" {
                 leaf_hash = d.hash.clone()
-                assert d.allow_ffi && d.caps == [blood.drive_core.Cap.Net] && d.allow_callbacks == ["on_ev"]
+                assert d.allow_ffi
+                assert d.caps == [.Net]
+                assert d.allow_exports == ["on_ev"]
             }
         }
         assert leaf_hash != "" && denied.text.contains(leaf_hash) && partial.text.contains(leaf_hash)

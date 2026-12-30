@@ -10,17 +10,21 @@ priv fn pkg_cli_caps_bracket(caps: Vec<blood.drive_core.Cap>) -> str {
     "[${std.text.join(items, ", ")}]"
 }
 
-priv fn pkg_cli_flags_for(caps: Vec<blood.drive_core.Cap>, allow_ffi: bool, callbacks: Vec<str>) -> str {
+priv fn pkg_cli_flags_for(
+    caps: Vec<blood.drive_core.Cap>,
+    allow_ffi: bool,
+    allow_callbacks: bool,
+    exports: Vec<str>,
+) -> str {
     let parts: Vec<str> = []
     let sorted_caps = pkg_cli_caps_words(caps)
     if sorted_caps.len() > 0 {
         parts.push("--caps ${std.text.join(sorted_caps, ",")}")
     }
-    if allow_ffi {
-        parts.push("--allow-ffi")
-    }
-    for cb in blood.drive_core.lock_names_sorted(callbacks) {
-        parts.push("--allow-callback $cb")
+    if allow_ffi { parts.push("--allow-ffi") }
+    if allow_callbacks { parts.push("--allow-callbacks") }
+    for cb in blood.drive_core.lock_names_sorted(exports) {
+        parts.push("--allow-export $cb")
     }
     std.text.join(parts, " ")
 }
@@ -35,7 +39,8 @@ priv struct PkgAuthorityItemJson {
     @std.Json(omit_empty: true) priv via: Vec<str> = []
     priv caps: Vec<str> = []
     priv allow_ffi: bool = false
-    @std.Json(omit_empty: true) priv allow_callbacks: Vec<str> = []
+    priv allow_callbacks: bool = false
+    @std.Json(omit_empty: true) priv allow_exports: Vec<str> = []
     @std.Json(omit_empty: true) priv ffi_summary: str = ""
     priv snippet: str
     @std.Json(omit_empty: true) priv cli_flags: str = ""
@@ -60,10 +65,12 @@ priv struct PkgAuthorityIssue {
     priv via: Vec<str>
     priv missing_caps: Vec<blood.drive_core.Cap>
     priv missing_ffi: bool
-    priv missing_callbacks: Vec<str>
+    priv missing_callbacks: bool = false
+    priv missing_exports: Vec<str>
     priv total_caps: Vec<blood.drive_core.Cap>
     priv total_ffi: bool
-    priv total_callbacks: Vec<str>
+    priv total_callbacks: bool = false
+    priv total_exports: Vec<str>
     priv ffi_summary: str
     priv snippet: str
     priv cli_flags: str
@@ -99,7 +106,8 @@ priv fn pkg_cli_render_authority(cmd: str, fmt: blood.diag.RenderFormat, current
                 via: it.via.clone(),
                 caps: pkg_cli_caps_words(it.total_caps),
                 allow_ffi: it.total_ffi,
-                allow_callbacks: it.total_callbacks.clone(),
+                allow_callbacks: it.total_callbacks,
+                allow_exports: it.total_exports.clone(),
                 ffi_summary: it.ffi_summary.clone(),
                 snippet: it.snippet.clone(),
                 cli_flags: it.cli_flags.clone(),
@@ -149,9 +157,10 @@ priv fn pkg_cli_format_authority_lines(current_manifest: view str, issues: Vec<P
             if it.ffi_summary != "" { reqs.push("allow_ffi: true (${it.ffi_summary})") }
             else { reqs.push("allow_ffi: true") }
         }
-        if it.missing_callbacks.len() > 0 {
-            let quoted: Vec<str> = [blood.print.quoted_item(cb) for cb in it.missing_callbacks]
-            reqs.push("allow_callbacks: [${std.text.join(quoted, ", ")}]")
+        if it.missing_callbacks { reqs.push("allow_callbacks: true") }
+        if it.missing_exports.len() > 0 {
+            let quoted: Vec<str> = [blood.print.quoted_item(cb) for cb in it.missing_exports]
+            reqs.push("allow_exports: [${std.text.join(quoted, ", ")}]")
         }
         let req_text = if reqs.len() > 0 { std.text.join(reqs, ", ") } else { "explicit approval" }
         lines.push("  $kind dependency '${it.name}'$scope$in_file$esc$via_part requires $req_text")
@@ -409,7 +418,8 @@ priv fn pkg_cli_edge_issues(
     escalation: bool,
     need_caps: Vec<blood.drive_core.Cap>,
     need_ffi: bool,
-    need_cbs: Vec<str>,
+    need_allow_cb: bool,
+    need_exps: Vec<str>,
     ffi_summary: str,
 ) -> Vec<PkgAuthorityIssue> {
     let scope_caps: Vec<blood.drive_core.Cap> = need_caps.clone()
@@ -424,39 +434,36 @@ priv fn pkg_cli_edge_issues(
         let e = se.dep
         let missing_caps: Vec<blood.drive_core.Cap> = [c for c in scope_caps if !e.caps.contains(c)]
         let missing_ffi = scope_ffi && !e.allow_ffi
-        let missing_cbs: Vec<str> = [cb.clone() for cb in need_cbs if !e.allow_callbacks.contains(cb)]
-        if missing_caps.len() == 0 && !missing_ffi && missing_cbs.len() == 0 {
+        let missing_allow_cb = need_allow_cb && !e.allow_callbacks
+        let missing_exps: Vec<str> = [
+            cb.clone() for cb in need_exps if !e.allow_exports.contains(cb)
+        ]
+        if missing_caps.len() == 0 && !missing_ffi && !missing_allow_cb
+            && missing_exps.len() == 0
+        {
             continue
         }
         let total_caps = scope_caps.clone()
         let total_ffi = scope_ffi
-        let total_cbs: Vec<str> = []
-        for cb in e.allow_callbacks { total_cbs.push(cb.clone()) }
-        for cb in need_cbs { total_cbs.push(cb.clone()) }
-        total_cbs = blood.drive_core.lock_names_sorted(total_cbs)
-        let final_cbs: Vec<str> = if total_ffi { total_cbs } else { [] }
+        let final_allow_cb = total_ffi && (e.allow_callbacks || need_allow_cb)
+        let total_exps: Vec<str> = []
+        for cb in e.allow_exports { total_exps.push(cb.clone()) }
+        for cb in need_exps { total_exps.push(cb.clone()) }
+        total_exps = blood.drive_core.lock_names_sorted(total_exps)
+        let final_exps: Vec<str> = if total_ffi { total_exps } else { [] }
         let template = e.clone()
         template.caps = total_caps.clone()
         template.allow_ffi = total_ffi
-        template.allow_callbacks = final_cbs.clone()
+        template.allow_callbacks = final_allow_cb
+        template.allow_exports = final_exps.clone()
         let snippet = blood.drive_core.manifest_render_dep(template)
-        let cli_flags = pkg_cli_flags_for(total_caps, total_ffi, final_cbs)
+        let cli_flags = pkg_cli_flags_for(total_caps, total_ffi, final_allow_cb, final_exps)
         issues.push(PkgAuthorityIssue {
-            name: name.clone(),
-            manifest: se.manifest.clone(),
-            direct: true,
-            test_only,
-            escalation,
-            via: [],
-            missing_caps,
-            missing_ffi,
-            missing_callbacks: missing_cbs,
-            total_caps,
-            total_ffi,
-            total_callbacks: final_cbs,
-            ffi_summary: ffi_summary.clone(),
-            snippet,
-            cli_flags,
+            name: name.clone(), manifest: se.manifest.clone(), direct: true, test_only,
+            escalation, via: [], missing_caps, missing_ffi, missing_callbacks: missing_allow_cb,
+            missing_exports: missing_exps, total_caps, total_ffi,
+            total_callbacks: final_allow_cb, total_exports: final_exps,
+            ffi_summary: ffi_summary.clone(), snippet, cli_flags,
         })
     }
     issues
@@ -505,7 +512,7 @@ priv fn pkg_cli_issues_from_local(
         template.caps = d.total_caps.clone()
         template.allow_ffi = d.total_ffi
         let snippet = blood.drive_core.manifest_render_dep(template)
-        let cli_flags = pkg_cli_flags_for(d.total_caps, d.total_ffi, [])
+        let cli_flags = pkg_cli_flags_for(d.total_caps, d.total_ffi, false, [])
         let base_summary = if !d.missing_ffi {
             ""
         } else if d.ffi_external_deps.len() > 0 {
@@ -531,10 +538,12 @@ priv fn pkg_cli_issues_from_local(
             via: [],
             missing_caps: d.missing_caps.clone(),
             missing_ffi: d.missing_ffi,
-            missing_callbacks: [],
+            missing_callbacks: false,
+            missing_exports: [],
             total_caps: d.total_caps.clone(),
             total_ffi: d.total_ffi,
-            total_callbacks: [],
+            total_callbacks: false,
+            total_exports: [],
             ffi_summary,
             snippet,
             cli_flags,
@@ -554,8 +563,9 @@ priv fn pkg_cli_issues_from_locked_deficit(
     let issues: Vec<PkgAuthorityIssue> = []
     let Option.Some(d) = pkg_locked_by_name(lock, def.dep) else { return issues }
     let need_caps = pkg_sort_caps(def.caps)
+    let need_allow_cb = def.allow_callbacks
     let need_cbs = blood.drive_core.lock_names_sorted(def.callbacks)
-    let need_ffi = def.allow_ffi || need_cbs.len() > 0
+    let need_ffi = def.allow_ffi || need_allow_cb || need_cbs.len() > 0
     let grant_root = blood.drive_core.pkg_root_for(edited_root, d.test_only)
     let scoped_edges = pkg_cli_scoped_edges(local_members, d.name, d.test_only)
     if pkg_cli_needs_root_ceiling(scoped_edges) {
@@ -592,22 +602,36 @@ priv fn pkg_cli_issues_from_locked_deficit(
         pkg_cached_ffi_summary(cache, d.hash) ?? ""
     } else { "" }
     if scoped_edges.len() > 0 {
-        issues.append_move(move pkg_cli_edge_issues(d.name, scoped_edges, d.test_only, def.escalation, need_caps, need_ffi, need_cbs, ffi_summary))
+        issues.append_move(move pkg_cli_edge_issues(
+            d.name, scoped_edges, d.test_only, def.escalation, need_caps, need_ffi,
+            need_allow_cb, need_cbs, ffi_summary,
+        ))
     } else {
         let existing = blood.drive_core.root_grant_for(grant_root, d)
-        let granted_caps: Vec<blood.drive_core.Cap> = match existing { Option.Some(g) => g.caps.clone(), Option.None => [] }
-        let granted_ffi = match existing { Option.Some(g) => g.allow_ffi, Option.None => false }
-        let granted_cbs: Vec<str> = match existing { Option.Some(g) => g.allow_callbacks.clone(), Option.None => [] }
-        let missing_caps: Vec<blood.drive_core.Cap> = [c for c in need_caps if !granted_caps.contains(c)]
+        let granted_caps: Vec<blood.drive_core.Cap> = match existing {
+            .Some(g) => g.caps.clone(), .None => [],
+        }
+        let granted_ffi = match existing { .Some(g) => g.allow_ffi, .None => false }
+        let granted_allow_cb = match existing { .Some(g) => g.allow_callbacks, .None => false }
+        let granted_exps: Vec<str> = match existing {
+            .Some(g) => g.allow_exports.clone(), .None => [],
+        }
+        let missing_caps: Vec<blood.drive_core.Cap> = [
+            c for c in need_caps if !granted_caps.contains(c)
+        ]
         let missing_ffi = need_ffi && !granted_ffi
-        let missing_cbs: Vec<str> = [cb.clone() for cb in need_cbs if !granted_cbs.contains(cb)]
-        if existing is Option.None || missing_caps.len() > 0 || missing_ffi || missing_cbs.len() > 0 {
+        let missing_allow_cb = need_allow_cb && !granted_allow_cb
+        let missing_exps: Vec<str> = [cb.clone() for cb in need_cbs if !granted_exps.contains(cb)]
+        if existing is .None || missing_caps.len() > 0 || missing_ffi || missing_allow_cb
+            || missing_exps.len() > 0
+        {
             let via: Vec<str> = if def.via.len() >= 2 {
                 def.via.clone()
             } else {
                 match existing {
-                    Option.Some(g) => if g.via.len() >= 2 { g.via.clone() } else { pkg_find_via(cache, grant_root.deps, lock, selected_found, d.name) }
-                    Option.None => pkg_find_via(cache, grant_root.deps, lock, selected_found, d.name)
+                    .Some(g) => if g.via.len() >= 2 { g.via.clone() }
+                        else { pkg_find_via(cache, grant_root.deps, lock, selected_found, d.name) }
+                    .None => pkg_find_via(cache, grant_root.deps, lock, selected_found, d.name)
                 }
             }
             let total_caps: Vec<blood.drive_core.Cap> = []
@@ -616,34 +640,32 @@ priv fn pkg_cli_issues_from_locked_deficit(
             pkg_merge_caps(mut total_caps, need_caps)
             total_caps = pkg_sort_caps(total_caps)
             let total_ffi = granted_ffi || d.allow_ffi || need_ffi
-            let total_cbs: Vec<str> = []
-            for cb in granted_cbs { total_cbs.push(cb.clone()) }
-            for cb in need_cbs { total_cbs.push(cb.clone()) }
-            total_cbs = blood.drive_core.lock_names_sorted(total_cbs)
-            let final_cbs: Vec<str> = if total_ffi { total_cbs } else { [] }
-            let snippet = blood.drive_core.lock_grant_hint(d.name, total_caps, total_ffi, final_cbs, via)
+            let want_cb = granted_allow_cb || d.allow_callbacks || need_allow_cb
+            let final_allow_cb = total_ffi && want_cb
+            let total_exps: Vec<str> = []
+            for cb in granted_exps { total_exps.push(cb.clone()) }
+            for cb in need_cbs { total_exps.push(cb.clone()) }
+            total_exps = blood.drive_core.lock_names_sorted(total_exps)
+            let final_exps: Vec<str> = if total_ffi { total_exps } else { [] }
+            let snippet = blood.drive_core.lock_grant_hint(
+                d.name, total_caps, total_ffi, final_allow_cb, final_exps, via,
+            )
             issues.push(PkgAuthorityIssue {
-                name: d.name.clone(),
-                direct: false,
-                test_only: d.test_only,
-                escalation: false,
-                via,
-                missing_caps,
-                missing_ffi,
-                missing_callbacks: missing_cbs,
-                total_caps,
-                total_ffi,
-                total_callbacks: final_cbs,
-                ffi_summary: ffi_summary.clone(),
-                snippet,
-                cli_flags: "",
+                name: d.name.clone(), direct: false, test_only: d.test_only, escalation: false,
+                via, missing_caps, missing_ffi, missing_callbacks: missing_allow_cb,
+                missing_exports: missing_exps, total_caps, total_ffi,
+                total_callbacks: final_allow_cb, total_exports: final_exps,
+                ffi_summary: ffi_summary.clone(), snippet, cli_flags: "",
             })
         }
     }
     if !d.test_only {
         let test_edges = pkg_cli_scoped_edges(local_members, d.name, true)
         if test_edges.len() > 0 {
-            issues.append_move(move pkg_cli_edge_issues(d.name, test_edges, true, false, total_check_caps, total_check_ffi, need_cbs, ffi_summary))
+            issues.append_move(move pkg_cli_edge_issues(
+                d.name, test_edges, true, false, total_check_caps, total_check_ffi,
+                need_allow_cb, need_cbs, ffi_summary,
+            ))
         }
     }
     issues
@@ -669,7 +691,8 @@ priv struct PkgRequestedAuth {
     priv name: str
     priv caps: Vec<blood.drive_core.Cap>
     priv allow_ffi: bool
-    priv callbacks: Vec<str>
+    priv allow_callbacks: bool = false
+    priv exports: Vec<str>
 }
 
 priv struct PkgAuthorityReport {
@@ -698,9 +721,14 @@ priv fn pkg_cli_extract_requested_auth(
     } catch {
         err => fail pkg_workspace_fault(err)
     }
-    let callbacks = blood.drive_core.lock_names_sorted(raw_cbs)
-    let allow_ffi = manifest.ffi is .Some || callbacks.len() > 0u64
-    PkgRequestedAuth { name: d.name.clone(), caps, allow_ffi, callbacks }
+    let allow_callbacks = try {
+        blood.drive_core.pkg_ordinary_uses_callbacks(mut disk, tree_dir, manifest, d.path)?
+    } catch {
+        err => fail pkg_workspace_fault(err)
+    }
+    let exports = blood.drive_core.lock_names_sorted(raw_cbs)
+    let allow_ffi = manifest.ffi is .Some || allow_callbacks || exports.len() > 0
+    PkgRequestedAuth { name: d.name.clone(), caps, allow_ffi, allow_callbacks, exports }
 }
 
 /// Inspect every locked dependency against `edited_root`, `local_members`, its cached
@@ -783,6 +811,7 @@ priv fn pkg_cli_collect_authority_report(
             Option.None => ""
         }
         let need_ffi = d.allow_ffi || manifest.ffi is Option.Some { .. }
+        let need_allow_cb = d.allow_callbacks
         let escalation = false
         let esc_caps: Vec<blood.drive_core.Cap> = []
         let esc_ffi = false
@@ -791,6 +820,7 @@ priv fn pkg_cli_collect_authority_report(
             let _ = handled_defs.insert_str_view(def.dep)
             pkg_merge_caps(mut need_caps, def.caps)
             if def.allow_ffi { need_ffi = true }
+            if def.allow_callbacks { need_allow_cb = true }
             if def.escalation {
                 escalation = true
                 pkg_merge_caps(mut esc_caps, def.caps)
@@ -801,13 +831,14 @@ priv fn pkg_cli_collect_authority_report(
         pkg_merge_caps(mut member_need_caps, need_caps)
         member_need_caps = pkg_sort_caps(member_need_caps)
         let req_auth = pkg_cli_extract_requested_auth(tree_dir, manifest, d, symbols)?
-        let need_cbs = req_auth.callbacks.clone()
+        if req_auth.allow_callbacks { need_allow_cb = true }
+        let need_cbs = req_auth.exports.clone()
         requested.push(req_auth)
-        for cb in d.allow_callbacks {
+        for cb in d.allow_exports {
             if !need_cbs.contains(cb) { need_cbs.push(cb.clone()) }
         }
         need_cbs = blood.drive_core.lock_names_sorted(need_cbs)
-        if need_cbs.len() > 0 { need_ffi = true }
+        if need_allow_cb || need_cbs.len() > 0 { need_ffi = true }
 
         if pkg_cli_needs_root_ceiling(scoped_edges) {
             pkg_cli_check_root_ceiling(edited_root, d.name, d.test_only, need_caps)?
@@ -838,55 +869,56 @@ priv fn pkg_cli_collect_authority_report(
         )?
 
         if scoped_edges.len() > 0 {
-            issues.append_move(move pkg_cli_edge_issues(d.name, scoped_edges, d.test_only, escalation, need_caps, need_ffi, need_cbs, ffi_summary))
-        } else if need_caps.len() > 0 || need_ffi || need_cbs.len() > 0 {
+            issues.append_move(move pkg_cli_edge_issues(
+                d.name, scoped_edges, d.test_only, escalation, need_caps, need_ffi,
+                need_allow_cb, need_cbs, ffi_summary,
+            ))
+        } else if need_caps.len() > 0 || need_ffi || need_allow_cb || need_cbs.len() > 0 {
             let existing = blood.drive_core.root_grant_for(grant_root, d)
             let granted_caps: Vec<blood.drive_core.Cap> = match existing {
-                Option.Some(g) => g.caps.clone()
-                Option.None => []
+                .Some(g) => g.caps.clone(), .None => [],
             }
-            let granted_ffi = match existing {
-                Option.Some(g) => g.allow_ffi
-                Option.None => false
+            let granted_ffi = match existing { .Some(g) => g.allow_ffi, .None => false }
+            let granted_allow_cb = match existing { .Some(g) => g.allow_callbacks, .None => false }
+            let granted_exps: Vec<str> = match existing {
+                .Some(g) => g.allow_exports.clone(), .None => [],
             }
-            let granted_cbs: Vec<str> = match existing {
-                Option.Some(g) => g.allow_callbacks.clone()
-                Option.None => []
-            }
-            let missing_caps: Vec<blood.drive_core.Cap> = [c for c in need_caps if !granted_caps.contains(c)]
+            let missing_caps: Vec<blood.drive_core.Cap> = [
+                c for c in need_caps if !granted_caps.contains(c)
+            ]
             let missing_ffi = need_ffi && !granted_ffi
-            let missing_cbs: Vec<str> = [cb.clone() for cb in need_cbs if !granted_cbs.contains(cb)]
-            if existing is Option.None || missing_caps.len() > 0 || missing_ffi || missing_cbs.len() > 0 {
+            let missing_allow_cb = need_allow_cb && !granted_allow_cb
+            let missing_exps: Vec<str> = [
+                cb.clone() for cb in need_cbs if !granted_exps.contains(cb)
+            ]
+            if existing is .None || missing_caps.len() > 0 || missing_ffi || missing_allow_cb
+                || missing_exps.len() > 0
+            {
                 let via: Vec<str> = match existing {
-                    Option.Some(g) => if g.via.len() >= 2 { g.via.clone() } else { pkg_find_via(cache, grant_root.deps, lock, selected_found, d.name) }
-                    Option.None => pkg_find_via(cache, grant_root.deps, lock, selected_found, d.name)
+                    .Some(g) => if g.via.len() >= 2 { g.via.clone() }
+                        else { pkg_find_via(cache, grant_root.deps, lock, selected_found, d.name) }
+                    .None => pkg_find_via(cache, grant_root.deps, lock, selected_found, d.name)
                 }
                 let total_caps: Vec<blood.drive_core.Cap> = []
                 pkg_merge_caps(mut total_caps, granted_caps)
                 pkg_merge_caps(mut total_caps, need_caps)
                 total_caps = pkg_sort_caps(total_caps)
                 let total_ffi = granted_ffi || need_ffi
-                let total_cbs: Vec<str> = []
-                for cb in granted_cbs { total_cbs.push(cb.clone()) }
-                for cb in need_cbs { total_cbs.push(cb.clone()) }
-                total_cbs = blood.drive_core.lock_names_sorted(total_cbs)
-                let final_cbs: Vec<str> = if total_ffi { total_cbs } else { [] }
-                let snippet = blood.drive_core.lock_grant_hint(d.name, total_caps, total_ffi, final_cbs, via)
+                let final_allow_cb = total_ffi && (granted_allow_cb || need_allow_cb)
+                let total_exps: Vec<str> = []
+                for cb in granted_exps { total_exps.push(cb.clone()) }
+                for cb in need_cbs { total_exps.push(cb.clone()) }
+                total_exps = blood.drive_core.lock_names_sorted(total_exps)
+                let final_exps: Vec<str> = if total_ffi { total_exps } else { [] }
+                let snippet = blood.drive_core.lock_grant_hint(
+                    d.name, total_caps, total_ffi, final_allow_cb, final_exps, via,
+                )
                 issues.push(PkgAuthorityIssue {
-                    name: d.name.clone(),
-                    direct: false,
-                    test_only: d.test_only,
-                    escalation: false,
-                    via,
-                    missing_caps,
-                    missing_ffi,
-                    missing_callbacks: missing_cbs,
-                    total_caps,
-                    total_ffi,
-                    total_callbacks: final_cbs,
-                    ffi_summary: ffi_summary.clone(),
-                    snippet,
-                    cli_flags: "",
+                    name: d.name.clone(), direct: false, test_only: d.test_only, escalation: false,
+                    via, missing_caps, missing_ffi, missing_callbacks: missing_allow_cb,
+                    missing_exports: missing_exps, total_caps, total_ffi,
+                    total_callbacks: final_allow_cb, total_exports: final_exps,
+                    ffi_summary: ffi_summary.clone(), snippet, cli_flags: "",
                 })
             }
         }
@@ -895,7 +927,10 @@ priv fn pkg_cli_collect_authority_report(
         if !d.test_only {
             let test_edges = pkg_cli_scoped_edges(local_members, d.name, true)
             if test_edges.len() > 0 {
-                issues.append_move(move pkg_cli_edge_issues(d.name, test_edges, true, false, check_caps, check_ffi, need_cbs, ffi_summary))
+                issues.append_move(move pkg_cli_edge_issues(
+                    d.name, test_edges, true, false, check_caps, check_ffi,
+                    need_allow_cb, need_cbs, ffi_summary,
+                ))
             }
         }
     }
