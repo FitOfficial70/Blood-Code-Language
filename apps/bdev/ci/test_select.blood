@@ -24,8 +24,8 @@ priv const CI_SELECT_SCOPED_FILES: [str; 1] = [
     "pkg/pty/cli_bash_complete_tests.blood",
 ]
 /// Single source of truth for the compiler bootstrap closure (verified against package manifests
-/// by `blood-dev kaizen`). Non-scoped members are read from `HEAD` and parsed via
-/// `parse_bootstrap_members` to form the selector's query-only roots.
+/// by `blood-dev kaizen`). Read from `HEAD`, parsed via `parse_bootstrap_members`, and filtered
+/// via `ci_pkg_normalize_members` to yield every bootstrap `pkg/*` member (including `pkg/verify`).
 priv const CI_SELECT_BOOTSTRAP_MEMBERS_PATH: str = "tools/bootstrap-members.txt"
 
 /// Monotonic ceilings on non-covered test files not reached on Linux by the production-target
@@ -97,9 +97,9 @@ priv struct CiSelectTargets {
     /// module-sibling depth 1 stay exempt from `--max-files`; remaining depth 1 is budgeted by
     /// locality).
     direct: Vec<str>,
-    /// Directly edited surviving non-test `.blood` source files under bootstrap query-only roots
-    /// (outside `CI_SELECT_SCOPED_ROOTS`). Their depth-1 `compiler/` callers stay exempt from
-    /// `--max-files`; deeper transitive callers are budgeted alongside `direct`.
+    /// Directly edited surviving non-test `.blood` source files under bootstrap `pkg/*` members
+    /// (including scoped `pkg/verify`). Their depth-1 `compiler/` callers stay exempt from
+    /// `--max-files`; deeper transitive and non-`compiler/` callers merge with `direct`.
     bootstrap_direct: Vec<str>,
     /// Surviving non-test `.blood` source files expanded from changed `package.blood` manifests
     /// (excluding any already in `direct` or `bootstrap_direct`); all depths are budgeted under
@@ -137,26 +137,20 @@ priv fn ci_select_in_scope(path: str) -> bool {
     false
 }
 
-/// Derives non-scoped bootstrap query-only roots from `tools/bootstrap-members.txt` content by
-/// reusing `parse_bootstrap_members` (POSIX flavor for Git tree paths) and subtracting
-/// `CI_SELECT_SCOPED_ROOTS`.
-priv fn ci_select_query_only_roots_from_text(text: str) -> Result<Vec<str>, str> {
+/// Derives bootstrap `pkg/*` roots (everything except `std`, `compiler`, and `compiler/*`,
+/// matching `pkg-tests`) from `tools/bootstrap-members.txt` via `parse_bootstrap_members` (POSIX
+/// flavor for Git tree paths) and `ci_pkg_normalize_members`.
+priv fn ci_select_bootstrap_pkg_roots_from_text(text: str) -> Result<Vec<str>, str> {
     let members: Vec<str> = match parse_bootstrap_members(text, std.path.PathFlavor.Posix) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let out: Vec<str> = []
-    for m in members {
-        if !ci_select_in_scope("${m}/x") {
-            out.push(m.clone())
-        }
-    }
-    .Ok(out)
+    ci_pkg_normalize_members(members.view_of())
 }
 
 /// Reads `tools/bootstrap-members.txt` from the resolved `head_oid` commit and returns its
-/// non-scoped query-only roots, failing closed on missing, non-regular, or invalid blobs.
-priv fn ci_select_load_query_only_roots(
+/// bootstrap `pkg/*` roots, failing closed on missing, non-regular, or invalid blobs.
+priv fn ci_select_load_bootstrap_pkg_roots(
     root: str,
     head_oid: str,
     git_env: [str],
@@ -167,7 +161,7 @@ priv fn ci_select_load_query_only_roots(
             let txt: str = try { std.text.from_utf8(raw)? } catch {
                 std.Malformed { .. } => return .Err("${path} is not valid UTF-8"),
             }
-            ci_select_query_only_roots_from_text(txt)
+            ci_select_bootstrap_pkg_roots_from_text(txt)
         },
         .Ok(.Missing) => .Err("missing bootstrap members file in HEAD: ${path}"),
         .Ok(.NonRegular) => .Err("non-regular bootstrap members file in HEAD: ${path}"),
@@ -175,18 +169,18 @@ priv fn ci_select_load_query_only_roots(
     }
 }
 
-/// Whether `path` lies inside one of `query_only_roots`.
-priv fn ci_select_is_query_only_root(path: str, query_only_roots: [str]) -> bool {
-    for root in query_only_roots {
+/// Whether `path` lies inside one of `bootstrap_pkg_roots`.
+priv fn ci_select_is_bootstrap_pkg_root(path: str, bootstrap_pkg_roots: [str]) -> bool {
+    for root in bootstrap_pkg_roots {
         if path.starts_with("${root}/") { return true }
     }
     false
 }
 
 /// Whether `path` lies inside `CI_SELECT_SCOPED_ROOTS`, `CI_SELECT_SCOPED_FILES`, or
-/// `query_only_roots`.
-priv fn ci_select_is_query_root(path: str, query_only_roots: [str]) -> bool {
-    ci_select_in_scope(path) || ci_select_is_query_only_root(path, query_only_roots)
+/// `bootstrap_pkg_roots`.
+priv fn ci_select_is_query_root(path: str, bootstrap_pkg_roots: [str]) -> bool {
+    ci_select_in_scope(path) || ci_select_is_bootstrap_pkg_root(path, bootstrap_pkg_roots)
 }
 
 /// Matches canonical `manifest_data_file` (`compiler/drive_core/workspace/manifest.blood`):
@@ -274,8 +268,8 @@ priv fn ci_select_owning_pkg_root(path: str, pkg_roots: std.BTreeSet<str>) -> st
 
 /// Collects reverse-dependency query targets for `blood --read-only-store --json test --list
 /// --all-reaching`: surviving non-test `.blood` source files under scoped roots (`direct`) and
-/// bootstrap query-only roots (`bootstrap_direct`), plus surviving directly edited in-scope test
-/// files (`test_expanded`, budgeted strictly after production choices; query-only `pkg/*` test
+/// bootstrap `pkg/*` roots (`bootstrap_direct`), plus surviving directly edited in-scope test
+/// files (`test_expanded`, budgeted strictly after production choices; non-scoped `pkg/*` test
 /// files stay in leaf test batches).
 /// Refuses U+1FA78 source-alias paths before extension filtering. Changed `package.blood`
 /// manifests expand into `manifest_expanded` (the package's own surviving non-test `.blood` source
@@ -284,7 +278,7 @@ priv fn ci_select_owning_pkg_root(path: str, pkg_roots: std.BTreeSet<str>) -> st
 priv fn ci_select_reaching_targets(
     diff_entries: [CiSelectDiffEntry],
     head_files: std.BTreeSet<str>,
-    query_only_roots: [str],
+    bootstrap_pkg_roots: [str],
 ) -> Result<CiSelectTargets, str> {
     let direct: Vec<str> = []
     let bootstrap_direct: Vec<str> = []
@@ -301,7 +295,7 @@ priv fn ci_select_reaching_targets(
             return .Err("refusing source path with unsupported characters (U+1FA78 source alias): ${e.path}")
         }
         if e.deleted || !e.path.ends_with(".blood") { continue }
-        if !ci_select_is_query_root(e.path, query_only_roots) { continue }
+        if !ci_select_is_query_root(e.path, bootstrap_pkg_roots) { continue }
         if !ci_pkg_path_safe(e.path) {
             return .Err("refusing a .blood path with unsupported characters: ${e.path}")
         }
@@ -321,10 +315,10 @@ priv fn ci_select_reaching_targets(
             continue
         }
         if seen.insert(e.path.clone()) {
-            if in_scope {
-                direct.push(e.path.clone())
-            } else {
+            if ci_select_is_bootstrap_pkg_root(e.path, bootstrap_pkg_roots) {
                 bootstrap_direct.push(e.path.clone())
+            } else {
+                direct.push(e.path.clone())
             }
         }
     }
@@ -575,13 +569,13 @@ priv fn ci_select_fill_remaining(
     }
 }
 
-/// Pure selection planner combining Git diff entries, `HEAD` tree files, bootstrap query-only
+/// Pure selection planner combining Git diff entries, `HEAD` tree files, bootstrap `pkg/*`
 /// roots, validated host-input manifest rules, and bucketed reverse-dependency choices into a
 /// deterministic sorted list of test files.
 priv fn ci_select_plan(
     diff_entries: [CiSelectDiffEntry],
     head_files: std.BTreeSet<str>,
-    query_only_roots: [str],
+    bootstrap_pkg_roots: [str],
     manifest_path: str,
     host_rules: [CiHostRule],
     choices: CiSelectChoices,
@@ -614,8 +608,8 @@ priv fn ci_select_plan(
         }
         if !e.path.ends_with(".blood") { continue }
         let in_scope: bool = ci_select_in_scope(e.path)
-        let in_query_only: bool = ci_select_is_query_only_root(e.path, query_only_roots)
-        if !in_scope && !in_query_only { continue }
+        let in_boot_pkg: bool = ci_select_is_bootstrap_pkg_root(e.path, bootstrap_pkg_roots)
+        if !in_scope && !in_boot_pkg { continue }
         if !ci_pkg_path_safe(e.path) {
             return .Err("refusing a .blood path with unsupported characters: ${e.path}")
         }
@@ -727,7 +721,7 @@ priv fn ci_select_plan(
     }
 
     // Reverse-dependency picks:
-    // 1. Direct (depth <= 1) `compiler/` callers of bootstrap query-only edits are exempt from
+    // 1. Direct (depth <= 1) `compiler/` callers of bootstrap `pkg/*` edits are exempt from
     //    `--max-files` because `pkg-tests` excludes `compiler/` picks and cross-package callers
     //    cannot qualify as module siblings. Deeper bootstrap callers merge with `choices.direct`.
     // 2. `package.blood`-expanded choices fill remaining capacity after direct production choices.
@@ -928,11 +922,13 @@ priv fn ci_select_ls_tree(root: str, head_oid: str, pathspecs: [str], git_env: [
     }
 }
 
-priv fn ci_select_list_head_files(root: str, head_oid: str, query_only_roots: [str], git_env: [str]) -> Result<std.BTreeSet<str>, str> needs { std.sys.Process } {
+priv fn ci_select_list_head_files(root: str, head_oid: str, bootstrap_pkg_roots: [str], git_env: [str]) -> Result<std.BTreeSet<str>, str> needs { std.sys.Process } {
     let specs: Vec<str> = []
     for r in CI_SELECT_SCOPED_ROOTS { specs.push(r.clone()) }
     for f in CI_SELECT_SCOPED_FILES { specs.push(f.clone()) }
-    for r in query_only_roots { specs.push(r.clone()) }
+    for r in bootstrap_pkg_roots {
+        if !ci_select_in_scope("${r}/x") { specs.push(r.clone()) }
+    }
     match ci_select_ls_tree(root, head_oid, specs.view_of(), git_env) {
         .Ok(names) => .Ok(ci_pkg_str_set(names.view_of())),
         .Err(e) => .Err(e),
@@ -1002,10 +998,10 @@ priv fn ci_select_check_undeclared_host_callers(
     .Ok(())
 }
 
-/// Returns whether `dir` stays within `CI_SELECT_SCOPED_ROOTS` or `query_only_roots` and is not above
+/// Returns whether `dir` stays within `CI_SELECT_SCOPED_ROOTS` or `bootstrap_pkg_roots` and is not above
 /// `pkg_root` (when `pkg_root` is non-empty).
-priv fn ci_select_dir_within_bounds(dir: str, pkg_root: str, query_only_roots: [str]) -> bool {
-    if dir.len() == 0u64 || !ci_select_is_query_root("${dir}/x", query_only_roots) { return false }
+priv fn ci_select_dir_within_bounds(dir: str, pkg_root: str, bootstrap_pkg_roots: [str]) -> bool {
+    if dir.len() == 0u64 || !ci_select_is_query_root("${dir}/x", bootstrap_pkg_roots) { return false }
     if pkg_root.len() > 0u64 {
         return dir == pkg_root || dir.starts_with("${pkg_root}/")
     }
@@ -1020,10 +1016,10 @@ priv fn ci_select_next_fallback_dir(
     pkg_root: str,
     head_files: [str],
     skip_files: std.BTreeSet<str>,
-    query_only_roots: [str],
+    bootstrap_pkg_roots: [str],
 ) -> str {
     let cur: str = start_dir.clone()
-    while ci_select_dir_within_bounds(cur, pkg_root, query_only_roots) {
+    while ci_select_dir_within_bounds(cur, pkg_root, bootstrap_pkg_roots) {
         let pfx: str = "${cur}/"
         let has_other: bool = for hf in head_files {
             if hf.starts_with(pfx)
@@ -1055,7 +1051,7 @@ priv fn ci_select_query_reaching(
     blood_env: Option<[str]>,
     targets: [str],
     head_files: std.BTreeSet<str>,
-    query_only_roots: [str],
+    bootstrap_pkg_roots: [str],
 ) -> Result<Vec<CiListedChoice>, str> needs { std.sys.Process } {
     if targets.len() == 0u64 { return .Ok([]) }
     let req_files: std.BTreeSet<str> = std.BTreeSet.new()
@@ -1095,10 +1091,10 @@ priv fn ci_select_query_reaching(
         if ci_select_is_test_file(ut) { continue }
         let pkg_root: str = ci_select_owning_pkg_root(ut, pkg_roots)
         let start_dir: str = ci_select_parent_dir(ut)
-        if !ci_select_dir_within_bounds(start_dir, pkg_root, query_only_roots) {
+        if !ci_select_dir_within_bounds(start_dir, pkg_root, bootstrap_pkg_roots) {
             return .Err("blood --json test --list returned out-of-scope unknown target '${ut}'")
         }
-        let cand: str = ci_select_next_fallback_dir(start_dir, pkg_root, head_vec.view_of(), unknown_set, query_only_roots)
+        let cand: str = ci_select_next_fallback_dir(start_dir, pkg_root, head_vec.view_of(), unknown_set, bootstrap_pkg_roots)
         if cand.len() > 0u64 {
             let d: str = "${cand}/"
             if seen_fb.insert(d.clone()) {
@@ -1133,7 +1129,7 @@ priv fn ci_select_query_reaching(
             let trimmed: str = if ut.ends_with("/") { ut[0u64..ut.len() - 1u64].clone() } else { ut.clone() }
             if pkg_root.len() > 0u64 && trimmed == pkg_root { continue }
             let parent: str = ci_select_parent_dir(trimmed)
-            if !ci_select_dir_within_bounds(parent, pkg_root, query_only_roots) { continue }
+            if !ci_select_dir_within_bounds(parent, pkg_root, bootstrap_pkg_roots) { continue }
             let next_dir: str = "${parent}/"
             if tried.insert(next_dir.clone()) {
                 next_pending.push(next_dir.clone())
@@ -1172,7 +1168,7 @@ priv fn ci_select_run_coverage(
     manifest_path: str,
     rules: [CiHostRule],
     head_files: std.BTreeSet<str>,
-    query_only_roots: [str],
+    bootstrap_pkg_roots: [str],
     blood_bin: str,
     blood_env: Option<[str]>,
     git_env: [str],
@@ -1203,14 +1199,14 @@ priv fn ci_select_run_coverage(
         }
         prod_diff.push(CiSelectDiffEntry { deleted: false, path: f.clone() })
     }
-    let targets: CiSelectTargets = match ci_select_reaching_targets(prod_diff.view_of(), head_files, query_only_roots) {
+    let targets: CiSelectTargets = match ci_select_reaching_targets(prod_diff.view_of(), head_files, bootstrap_pkg_roots) {
         .Ok(t) => t,
         .Err(e) => return .Err(e),
     }
     let all_prod: Vec<str> = Vec.with_capacity(targets.direct.len() + targets.bootstrap_direct.len())
     for t in targets.direct.view_of() { all_prod.push(t.clone()) }
     for t in targets.bootstrap_direct.view_of() { all_prod.push(t.clone()) }
-    let reached_choices: Vec<CiListedChoice> = match ci_select_query_reaching(root, blood_bin, blood_env, all_prod.view_of(), head_files, query_only_roots) {
+    let reached_choices: Vec<CiListedChoice> = match ci_select_query_reaching(root, blood_bin, blood_env, all_prod.view_of(), head_files, bootstrap_pkg_roots) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -1218,7 +1214,7 @@ priv fn ci_select_run_coverage(
     let plan: CiSelectPlan = match ci_select_plan(
         prod_diff.view_of(),
         head_files,
-        query_only_roots,
+        bootstrap_pkg_roots,
         manifest_path,
         rules,
         cov_choices,
@@ -1312,15 +1308,15 @@ priv fn ci_select_exec(args: [str]) -> Result<str, str> needs { std.sys.Fs, std.
         if ci_select_check_undeclared_host_callers(root, head_oid, manifest_path, rules.view_of(), git_env.view_of()) is .Err(e) {
             return .Err(e)
         }
-        let query_only_roots: Vec<str> = match ci_select_load_query_only_roots(root, head_oid, git_env.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
-        let head_files: std.BTreeSet<str> = match ci_select_list_head_files(root, head_oid, query_only_roots.view_of(), git_env.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let bootstrap_pkg_roots: Vec<str> = match ci_select_load_bootstrap_pkg_roots(root, head_oid, git_env.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let head_files: std.BTreeSet<str> = match ci_select_list_head_files(root, head_oid, bootstrap_pkg_roots.view_of(), git_env.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let blood_bin: str = match ci_select_resolve_blood_bin(parsed.blood) { .Ok(p) => p, .Err(e) => return .Err(e) }
         let blood_env_buf: Vec<str> = match cache_dir {
             .Some(cd) => ci_pkg_blood_env(cd),
             .None => [],
         }
         let blood_env: Option<[str]> = if blood_env_buf.len() > 0u64 { .Some(blood_env_buf.view_of()) } else { .None }
-        return ci_select_run_coverage(root, head_oid, manifest_path, rules.view_of(), head_files, query_only_roots.view_of(), blood_bin, blood_env, git_env.view_of())
+        return ci_select_run_coverage(root, head_oid, manifest_path, rules.view_of(), head_files, bootstrap_pkg_roots.view_of(), blood_bin, blood_env, git_env.view_of())
     }
 
     if parsed.args.len() < 1u64 || parsed.args.len() > 2u64 { return .Err("expected BASE [HEAD]") }
@@ -1368,9 +1364,9 @@ priv fn ci_select_exec(args: [str]) -> Result<str, str> needs { std.sys.Fs, std.
     if ci_select_check_undeclared_host_callers(root, head_oid, manifest_path, rules.view_of(), git_env.view_of()) is .Err(e) {
         return .Err(e)
     }
-    let query_only_roots: Vec<str> = match ci_select_load_query_only_roots(root, head_oid, git_env.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let head_files: std.BTreeSet<str> = match ci_select_list_head_files(root, head_oid, query_only_roots.view_of(), git_env.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let query_targets: CiSelectTargets = match ci_select_reaching_targets(diff_entries.view_of(), head_files, query_only_roots.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let bootstrap_pkg_roots: Vec<str> = match ci_select_load_bootstrap_pkg_roots(root, head_oid, git_env.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let head_files: std.BTreeSet<str> = match ci_select_list_head_files(root, head_oid, bootstrap_pkg_roots.view_of(), git_env.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let query_targets: CiSelectTargets = match ci_select_reaching_targets(diff_entries.view_of(), head_files, bootstrap_pkg_roots.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
 
     let choices: CiSelectChoices = CiSelectChoices { direct: [], bootstrap: [], manifest: [], test_helpers: [] }
     if query_targets.direct.len() > 0u64
@@ -1390,7 +1386,7 @@ priv fn ci_select_exec(args: [str]) -> Result<str, str> needs { std.sys.Fs, std.
             .None => [],
         }
         let blood_env: Option<[str]> = if blood_env_buf.len() > 0u64 { .Some(blood_env_buf.view_of()) } else { .None }
-        let qr: [str] = query_only_roots.view_of()
+        let qr: [str] = bootstrap_pkg_roots.view_of()
         if query_targets.direct.len() > 0u64 {
             choices.direct = match ci_select_query_reaching(root, blood_bin, blood_env, query_targets.direct.view_of(), head_files, qr) { .Ok(v) => v, .Err(e) => return .Err(e) }
         }
@@ -1408,7 +1404,7 @@ priv fn ci_select_exec(args: [str]) -> Result<str, str> needs { std.sys.Fs, std.
     let plan: CiSelectPlan = match ci_select_plan(
         diff_entries.view_of(),
         head_files,
-        query_only_roots.view_of(),
+        bootstrap_pkg_roots.view_of(),
         manifest_path,
         rules.view_of(),
         choices,

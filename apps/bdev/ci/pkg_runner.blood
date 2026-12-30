@@ -1386,8 +1386,9 @@ priv fn ci_pkg_cleanup_head_tmp(head_tmp: Option<str>) needs { std.sys.Fs, std.s
 
 /// Drops reaching tests from `listed_names` whose every recorded `CiListedChoice` lies under
 /// `compiler/` (owned by `compiler-tests` on PRs/merge groups, where depth-1 `compiler/` callers of
-/// bootstrap `pkg/*` edits are exempt from `--max-files` and deeper transitive tiers are budgeted
-/// like `std/` and `compiler/` edits, and by nightly `compiler` shards on schedule; matches
+/// directly edited non-test `.blood` sources under bootstrap `pkg/*` members are exempt from
+/// `--max-files`, while `package.blood`-only edits and deeper transitive tiers stay budgeted like
+/// `std/` and `compiler/` edits, and by nightly `compiler` shards on schedule; matches
 /// `ci_pkg_normalize_members`). Choices with an omitted `path` (`""`), names
 /// absent from `listed_choices`, and display names shared with any non-`compiler/` choice are
 /// retained (fail-safe). Returns `(kept, excluded_count)`.
