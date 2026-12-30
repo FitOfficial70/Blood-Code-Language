@@ -646,3 +646,26 @@ test "non-constructor manifest entries name the field, expected tag, and span" {
     }
     assert bad_inner
 }
+
+test "Ffi.symbols distinguishes omitted None from explicit empty and non-empty lists" {
+    let omitted = pkg_decode("Package { name: \"a\", ffi: Ffi {} }\n")?
+    let .Some(ffi_omitted) = omitted.ffi else {
+        assert false
+        return
+    }
+    assert ffi_omitted.symbols is .None
+
+    let empty = pkg_decode("Package { name: \"a\", ffi: Ffi { symbols: [] } }\n")?
+    let .Some(ffi_empty) = empty.ffi else {
+        assert false
+        return
+    }
+    assert ffi_empty.symbols == .Some([])
+
+    let named = pkg_decode("Package { name: \"a\", ffi: Ffi { symbols: [\"foo\", \"bar_*\"] } }\n")?
+    let .Some(ffi_named) = named.ffi else {
+        assert false
+        return
+    }
+    assert ffi_named.symbols == .Some(["foo", "bar_*"])
+}

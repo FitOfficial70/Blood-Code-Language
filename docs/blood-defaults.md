@@ -112,7 +112,8 @@ A package you fetch gets nothing until you grant it:
   chain, such as `Grant { via: ["http", "tls"], caps: [.Fs] }`. Only the root's grants count. A new chain or a wider
   request needs a new grant.
 - **C code:** `allow_ffi: true` on the `Dep` or `Grant`. This runs **trusted native code** with all of
-  your program's rights. It isn't a sandbox. `ffi.symbols` lists what the package links, so read it first.
+  your program's rights (no sandbox). `ffi.symbols` is an optional ceiling;
+  read `package.lock` `ffi_symbols`.
 - **C callbacks:** a fetched package may define `@export` or `@c_fn` functions only if you list each
   exact name in `allow_callbacks`.
 
