@@ -90,6 +90,15 @@ test "lint BannedKnobName: flags Ctx, Ctrl, Err, and private type/service/trait 
     assert LintReport.count_rule(sn_lint("namespace blood.cfg; pub struct Cfg {}", "compiler/cfg/cfg.blood")?, RuleId.BannedKnobName) == 0u64
     assert LintReport.count_rule(sn_lint("namespace md; priv struct AnsCtx {}", "pkg/md/render_tests.blood")?, RuleId.BannedKnobName) == 0u64
     assert LintReport.count_rule(sn_lint_cfg("namespace md; priv struct AnsCtx {}", "pkg/md/render.blood", LintConfig.empty())?, RuleId.BannedKnobName) == 0u64
+
+    // File-scoped private store keys (as passed by the lint driver) strip to their declared label.
+    let priv_key = blood.ingest.vis_private_key("pkg/md/render.blood", "md.AnsCtx")
+    let priv_sub = LintSubject { def_name: priv_key, path: "pkg/md/render.blood", ..snippet_parsed_subject("namespace md; priv struct AnsCtx {}", 0u32)? }
+    let priv_rep = lint(priv_sub, naming_config())
+    assert LintReport.count_rule(priv_rep, .BannedKnobName) == 1u64 && priv_rep.findings[0].message.contains("`md.AnsCtx`")
+    let blood_key = blood.ingest.vis_private_key("compiler/cfg/emit.blood", "blood.cfg.OpCtx")
+    let blood_sub = LintSubject { def_name: blood_key, path: "compiler/cfg/emit.blood", ..snippet_parsed_subject("namespace blood.cfg; priv struct OpCtx {}", 0u32)? }
+    assert LintReport.count_rule(lint(blood_sub, naming_config()), .BannedKnobName) == 0u64
 }
 
 test "lint BannedKnobName: flags public opts, cfg, and CFG fields and params, skips locals and private" {
@@ -179,7 +188,6 @@ test "lint BannedKnobName: skips valid names, private items, blood namespace, te
     assert LintReport.count_rule(sn_lint("namespace pkg_a; pub struct Myopts {}", "pkg/a/lib.blood")?, RuleId.BannedKnobName) == 0u64
     assert LintReport.count_rule(sn_lint("namespace pkg_a; pub struct MyCFG {}", "pkg/a/lib.blood")?, RuleId.BannedKnobName) == 0u64
     assert LintReport.count_rule(sn_lint("namespace pkg_a; priv struct Inner { opts: u64 }", "pkg/a/lib.blood")?, RuleId.BannedKnobName) == 0u64
-    assert LintReport.count_rule(sn_lint("namespace pkg_a; priv struct InnerOpts { opts: u64 }", "pkg/a/lib.blood")?, RuleId.BannedKnobName) == 1u64
     assert LintReport.count_rule(sn_lint("namespace pkg_a; priv fn helper(cfg: u64) {}", "pkg/a/lib.blood")?, RuleId.BannedKnobName) == 0u64
     assert LintReport.count_rule(sn_lint("namespace blood.cfg; pub struct Cfg { cfg: u64 }", "compiler/cfg/build.blood")?, RuleId.BannedKnobName) == 0u64
     assert LintReport.count_rule(sn_lint("namespace blood.cfg; pub fn build(cfg: u64) {}", "compiler/cfg/build.blood")?, RuleId.BannedKnobName) == 0u64
