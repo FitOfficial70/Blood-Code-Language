@@ -602,6 +602,7 @@ priv fn check_bool_param_flag_fn(subject: LintSubject, func: blood.DefFn, mut ou
         }
         .None => count_def_bool_params(subject.def.types, func.params.view_of())
     }
+    if counts.read < 2 && counts.mutable < 2 { return }
     flag_bool_param_counts(subject, "function", subject.label(), blood.Site.Whole, counts, mut out)
 }
 
@@ -617,6 +618,7 @@ priv fn check_bool_param_flag_ops(subject: LintSubject, ops: [blood.DefOpSig], m
                     let op = sig_ops[i]
                     if op.symbol is .Some || op.params.len() < 2 { continue }
                     let counts = count_sig_bool_params(sig.types, op.params.view_of())
+                    if counts.read < 2 && counts.mutable < 2 { continue }
                     flag_bool_param_counts(subject, "operation", "${label}.${op.name}", .Decl { part: .Op { index: i } }, counts, mut out)
                 }
             }
@@ -627,6 +629,7 @@ priv fn check_bool_param_flag_ops(subject: LintSubject, ops: [blood.DefOpSig], m
                 let op = ops[i]
                 if op.symbol is .Some || op.params.len() < 2 { continue }
                 let counts = count_def_bool_params(subject.def.types, op.params.view_of())
+                if counts.read < 2 && counts.mutable < 2 { continue }
                 flag_bool_param_counts(subject, "operation", "${label}.${op.name}", .Decl { part: .Op { index: i } }, counts, mut out)
             }
         }
