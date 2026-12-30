@@ -139,6 +139,11 @@ priv fn impl_op_state(
     let sub = Subst.Concrete { args, self_ty: Option.Some(self_ty) }
     structural_grants(op_ctx, mut s)?
     impl_op_header(op_ctx, mut s, trait_row, target, op_idx, sub, layer_op_site(def_op_idx))?
+    errdefer {
+        if std.mem.take(mut s.pending_comptime) is .Some(need) {
+            op_ctx.pending_comptime = .Some(move need)
+        }
+    }
     stage_body(op_ctx, mut s, body)?
     s
 }

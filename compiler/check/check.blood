@@ -61,6 +61,10 @@ pub struct Env {
     priv derive_sealed_trait: Option<blood.DefSubject> = .None
     pub visibility: blood.Vis = .Public
     priv row_vis: Vec<blood.Vis> = []
+    /// Settled `comptime { ... }` and `comptime if` results supplied by the query stage.
+    priv comptime: ComptimeAnswers = ComptimeAnswers {}
+    /// Pending `comptime` thunk surfaced out of a method-owning (`impl`/`layer`) op check.
+    priv pending_comptime: Option<Box<ComptimeNeed>> = .None
 }
 
 /// Derive a child `Env` moving `parent` in place (zero-copy for `d`, `sigs`, `open`, `pkg`,
@@ -177,6 +181,10 @@ pub struct State {
     /// Inside a `fork`/`all`/`race` arm, which runs as its own task: a `return` there, spliced
     /// `@inline` and trailing blocks included, has no caller frame to leave to.
     in_conc_arm: bool = false
+    /// Inside an isolated `comptime { ... }` or `comptime if` condition scratch check.
+    priv in_comptime: bool = false
+    /// First unevaluated `comptime` thunk waiting for the query stage to execute it.
+    priv pending_comptime: Option<Box<ComptimeNeed>> = .None
     /// View-to-owned coercion mismatches recorded during temp coercion (drained at expression/stage boundaries).
     view_diags: Vec<blood.Diag> = []
     /// Diagnostics from initializers and statements a recovery point kept checking past: drained
