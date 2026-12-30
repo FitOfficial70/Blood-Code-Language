@@ -1,0 +1,34 @@
+// Migration rules for v0.0.29 (schema_version 1).
+//
+// Struct-field additions and behavioral changes are recorded as type-keyed
+// `.Note` entries because fields are not top-level items.
+
+Migration {
+    schema_version: 1
+    to: "0.0.29"
+    rules: [
+        .Rename { from: "metrics.Registry.register_counter", to: "metrics.Registry.register", origin: .Blood }
+        .Rename { from: "metrics.Registry.register_counter_vec", to: "metrics.Registry.register", origin: .Blood }
+        .Rename { from: "metrics.Registry.register_float_counter", to: "metrics.Registry.register", origin: .Blood }
+        .Rename { from: "metrics.Registry.register_float_counter_vec", to: "metrics.Registry.register", origin: .Blood }
+        .Rename { from: "metrics.Registry.register_float_gauge", to: "metrics.Registry.register", origin: .Blood }
+        .Rename { from: "metrics.Registry.register_float_gauge_vec", to: "metrics.Registry.register", origin: .Blood }
+        .Rename { from: "metrics.Registry.register_gauge", to: "metrics.Registry.register", origin: .Blood }
+        .Rename { from: "metrics.Registry.register_gauge_vec", to: "metrics.Registry.register", origin: .Blood }
+        .Rename { from: "metrics.Registry.register_histogram", to: "metrics.Registry.register", origin: .Blood }
+        .Rename { from: "metrics.Registry.register_histogram_vec", to: "metrics.Registry.register", origin: .Blood }
+        .Note { symbol: "metrics.Registry.register_counter_vec_with_labels", message: "removed; call r.register(name, help, metric, labels) (metric now precedes optional labels: [Label] = [])", origin: .Blood }
+        .Note { symbol: "metrics.Registry.register_counter_with_labels", message: "removed; call r.register(name, help, metric, labels) (metric now precedes optional labels: [Label] = [])", origin: .Blood }
+        .Note { symbol: "metrics.Registry.register_float_counter_vec_with_labels", message: "removed; call r.register(name, help, metric, labels) (metric now precedes optional labels: [Label] = [])", origin: .Blood }
+        .Note { symbol: "metrics.Registry.register_float_counter_with_labels", message: "removed; call r.register(name, help, metric, labels) (metric now precedes optional labels: [Label] = [])", origin: .Blood }
+        .Note { symbol: "metrics.Registry.register_float_gauge_vec_with_labels", message: "removed; call r.register(name, help, metric, labels) (metric now precedes optional labels: [Label] = [])", origin: .Blood }
+        .Note { symbol: "metrics.Registry.register_float_gauge_with_labels", message: "removed; call r.register(name, help, metric, labels) (metric now precedes optional labels: [Label] = [])", origin: .Blood }
+        .Note { symbol: "metrics.Registry.register_gauge_vec_with_labels", message: "removed; call r.register(name, help, metric, labels) (metric now precedes optional labels: [Label] = [])", origin: .Blood }
+        .Note { symbol: "metrics.Registry.register_gauge_with_labels", message: "removed; call r.register(name, help, metric, labels) (metric now precedes optional labels: [Label] = [])", origin: .Blood }
+        .Note { symbol: "metrics.Registry.register_histogram_vec_with_labels", message: "removed; call r.register(name, help, metric, labels) (metric now precedes optional labels: [Label] = [])", origin: .Blood }
+        .Note { symbol: "metrics.Registry.register_histogram_with_labels", message: "removed; call r.register(name, help, metric, labels) (metric now precedes optional labels: [Label] = [])", origin: .Blood }
+        .Note { symbol: "metrics.Registry.with_config", message: "now takes move config: metrics.Registry.Config (prefix: Option<str> = .None, const_labels: Vec<Label> = []); pass .None for no prefix because .Some(\"\") now fails with Error.InvalidMetricName", origin: .Blood }
+        .Note { symbol: "metrics.Registry.with_const_labels", message: "removed; call metrics.Registry.with_config(metrics.Registry.Config { const_labels: [...] })", origin: .Blood }
+        .Note { symbol: "metrics.Registry.with_prefix", message: "removed; call metrics.Registry.with_config(metrics.Registry.Config { prefix: .Some(prefix) })", origin: .Blood }
+    ]
+}
