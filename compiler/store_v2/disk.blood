@@ -271,45 +271,15 @@ priv fn open_audit_backing(
             .Resident(move bytes, move index)
         }
         .Sealed(rec) => {
-            let .Some(root) = std_backing_dir else { fail DiskFault.Unavailable }
-            if root == "" { fail DiskFault.Unavailable }
             // `.VerifyPack` only runs when `meta.seal != rec.seal`, preserving exact
             // dual-header/footer tamper detection on the cold mismatch path at zero
             // happy-path cost.
-            let (fd, st, meta) = open_sealed_backing_pack(rec, .Some(root.clone()), .VerifyPack)?
-            let pack_path = backing_pack_path(root)
-            let reuse = match cached_std_index {
-                .Some(g) => std_backing_index_matches(g, rec, pack_path, st)
-                .None => false
-            }
-            let loaded: Option<StdIndex> = if reuse {
-                .None
-            } else {
-                let g = {
-                    errdefer std.sys.close_quiet(move fd)
-                    read_sealed_genesis_index(root, rec, st, meta)?
-                }
-                .Some(move g)
-            }
+            let (fd, st, loaded) = open_sealed_backing_indexed(
+                rec, std_backing_dir, cached_std_index, .VerifyPack,
+            )?
             .Sealed { fd: move fd, stamp: st, loaded: move loaded }
         }
     }
-}
-
-/// Read and digest-verify one demanded frame `h` from a pinned sealed `backing.pack`
-/// into `out` (never into `Forest.objects`). Returns `false` when `h` is absent from `g`.
-priv fn load_sealed_scrub_page(
-    g: StdIndex,
-    fd: std.os.Fd,
-    h: blood_core.ContentDigest,
-    mut out: Map<blood_core.ContentDigest, Vec<u8>>,
-) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    let hit = std_index_slot(g, g.stamp.len, h) ?? fail DiskFault.Corrupt
-    let .Some((frame_at, part_end)) = hit else { return false }
-    let payload = read_std_prefix_frame(fd, frame_at, part_end, g.stamp)?
-    if blood_core.blob_id(payload.view_of()) != h { fail DiskFault.Corrupt }
-    out.insert(h, move payload)
-    true
 }
 
 priv fn sealed_fd_matches_stamp(
@@ -329,22 +299,24 @@ priv fn scrub_audit_history(
     format: u64,
     lock_state: AuditLock,
     sealed: Option<view StdIndex>,
-    sealed_fd: Option<std.os.Fd>,
+    mut sealed_fd: Option<std.os.Fd>,
 ) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let seen: Set<ScrubKey> = []
-    let sealed_pages: Map<blood_core.ContentDigest, Vec<u8>> = Map.new()
+    let sealed_pages = Forest.new()
     for at in history {
         loop {
             let miss: Option<blood_core.ContentDigest> = try {
-                scrub_snapshot(fresh, at, mut seen, sealed, .Some(sealed_pages))?
+                scrub_snapshot(fresh, at, mut seen, sealed, .Some(sealed_pages.objects))?
                 .None
             } catch {
                 Demand { damaged: true, .. } => fail DiskFault.Corrupt
                 Demand { address, damaged: false } => .Some(address)
             }
             let .Some(h) = miss else { break }
-            let loaded = if sealed is .Some(g) && sealed_fd is .Some(bfd) && !sealed_pages.contains(h) {
-                load_sealed_scrub_page(g, bfd, h, mut sealed_pages)?
+            let loaded = if !h.is_zero() && sealed is .Some(g) && sealed_fd is .Some(_)
+                && !sealed_pages.objects.contains(h)
+            {
+                load_std_index_page(g, mut sealed_pages, mut sealed_fd, h)?
             } else {
                 false
             }
@@ -451,11 +423,11 @@ priv fn audit_session(
     {
         let history = s.store.history()[0..s.history_len]
         if sealed_loaded is .Some(g) {
-            scrub_audit_history(fresh, history, s.dir, s.anchor.format, lock_state, .Some(g), sealed_fd)?
+            scrub_audit_history(fresh, history, s.dir, s.anchor.format, lock_state, .Some(g), mut sealed_fd)?
         } else if sealed_use_cached {
-            scrub_audit_history(fresh, history, s.dir, s.anchor.format, lock_state, cached_std_index, sealed_fd)?
+            scrub_audit_history(fresh, history, s.dir, s.anchor.format, lock_state, cached_std_index, mut sealed_fd)?
         } else {
-            scrub_audit_history(fresh, history, s.dir, s.anchor.format, lock_state, .None, sealed_fd)?
+            scrub_audit_history(fresh, history, s.dir, s.anchor.format, lock_state, .None, mut sealed_fd)?
         }
     }
     if sealed_stamp is .Some(st) && !sealed_fd_matches_stamp(sealed_fd, st)? {

@@ -228,9 +228,14 @@ priv fn admit_genesis(mut dest: Forest, raw: [u8]) fails { DiskFault } {
 /// On `gen > 0`, [[audit_session]] runs with `AuditBacking.SealedIndex` while
 /// holding the shared lock: a private `$dir/backing` is verified in full and
 /// attached into `Forest.backing`, while a sealed `$dir/backing.seal` checks
-/// `backing.pack`'s header/footer and `genesis.k2` index (reusing
-/// `s.std_backing_index` only when [[std_backing_index_matches]] holds) and
-/// reads only demanded mixed-pair or index frames into an ephemeral side map.
+/// `backing.pack`'s header/footer and `genesis.k2` index, skipping only
+/// untouched sealed subtrees and definition blobs matching `genesis.k2`'s `tree`
+/// at the same kind, depth, and route (plus non-local asset blobs in `StdIndex`)
+/// and reading demanded frames into an ephemeral side forest. A warm session
+/// reuses `s.std_backing_index` when [[std_backing_index_matches]] holds
+/// against `backing.pack`'s header/footer/stat (assuming an immutable toolchain
+/// directory, so removing or tampering `genesis.k2` alone is caught on a cold
+/// session or [[Session.audit]]).
 /// In both cases untouched pinned bytes remain external and are never copied
 /// into `objects.<inc>`. Newly staged objects use `Forest.stage_at` (after
 /// verifying their digest) so they deduplicate only against local `objects`,

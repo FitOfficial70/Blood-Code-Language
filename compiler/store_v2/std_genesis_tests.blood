@@ -3899,35 +3899,49 @@ test "sealed-backing compaction skips full pack read, preserves mixed pairs, and
         }
         std.sys.Fs.write("/sc-sys/backing.pack", orig_pack)?
 
-        // 5. Dangling local directory link to a digest absent from `StdIndex` fails `Corrupt`.
-        initialize("/sc-dangle", 7, "main", mut cuts)?
-        let d = recover_tip("/sc-dangle", bk)?
-        let gd = StdGenesis.open_lazy("/sc-sys", key, 29)?
-        let .Ok(_) = d.prepare_genesis(
-            move gd, [k2_create(0, "main", b"v1".to_vec(), [.Bound(small_id)])],
-        )? else { fail damaged() }
-        d.publish(mut cuts)?
+        // 5. Dangling links, wrong-kind sealed frames (`DefContent` in an `assets` directory),
+        //    and mismatched sealed `(definitions, bindings)` pairs all fail `Corrupt`.
         let missing = blood_core.digest("blood.test.sealed-compact", b"absent-from-std-index")
-        let bad_assets = d.store.pages.stage(
-            blood_core.packed<Vec<Link>>([Link { slot: 0u64, address: missing }]),
-        )
-        let cur = d.current()
-        let bad_snap = blood_core.Snapshot {
-            image: blood_core.WorkspaceImage {
-                definitions: cur.image.definitions,
-                bindings: cur.image.bindings,
-                assets: bad_assets,
-            },
-            indexes: cur.indexes,
-            parents: .One(cur.id()),
+        for case_idx in 0u64..3u64 {
+            let ddir = "/sc-dangle-$case_idx"
+            initialize(ddir, 7, "main", mut cuts)?
+            let d = recover_tip(ddir, bk)?
+            let gd = StdGenesis.open_lazy("/sc-sys", key, 29)?
+            let .Ok(_) = d.prepare_genesis(
+                move gd, [k2_create(0, "main", b"v1".to_vec(), [.Bound(small_id)])],
+            )? else { fail damaged() }
+            d.publish(mut cuts)?
+            let cur = d.current()
+            let bad_image = if case_idx < 2u64 {
+                let target = if case_idx == 0u64 { missing } else { small_blob }
+                let bad_assets = d.store.pages.stage(
+                    blood_core.packed<Vec<Link>>([Link { slot: 0u64, address: target }]),
+                )
+                blood_core.WorkspaceImage {
+                    definitions: cur.image.definitions,
+                    bindings: cur.image.bindings,
+                    assets: bad_assets,
+                }
+            } else {
+                blood_core.WorkspaceImage {
+                    definitions: tree.image.definitions,
+                    bindings: small_bind_leaf,
+                    assets: cur.image.assets,
+                }
+            }
+            let bad_snap = blood_core.Snapshot {
+                image: bad_image,
+                indexes: cur.indexes,
+                parents: .One(cur.id()),
+            }
+            let bad_id = bad_snap.id()
+            d.store.versions.insert(bad_id, bad_snap)
+            d.store.serial += 1u64
+            store_set_tip(mut d.store, bad_snap, bad_id)
+            d.publish(mut cuts)?
+            let d_re = recover_tip(ddir, bk)?
+            assert stage_checkpoint_fault(d_re, .Corrupt, mut cuts)?
         }
-        let bad_id = bad_snap.id()
-        d.store.versions.insert(bad_id, bad_snap)
-        d.store.serial += 1u64
-        store_set_tip(mut d.store, bad_snap, bad_id)
-        d.publish(mut cuts)?
-        let d_re = recover_tip("/sc-dangle", bk)?
-        assert stage_checkpoint_fault(d_re, .Corrupt, mut cuts)?
 
         // 6. Full `Session.audit()` still detects a mid-pack bit-flip in a sealed `backing.pack`.
         let bad_mid = orig_pack.clone()
