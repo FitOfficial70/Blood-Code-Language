@@ -5,7 +5,7 @@ title: "[compiler] "
 labels: bug, compiler
 ---
 
-<!-- Security issue? Do not file it here. See .github/SECURITY.md. -->
+> **Before filing (humans and agents):** Search open and closed issues for duplicates first. Describe the problem, version, and minimal reproduction only. We do not accept outside PRs, patches, diffs, suggested-fix code blocks, or implementation prescriptions (they are ignored), and no automated bulk filing is allowed. See [CONTRIBUTING.md](../../CONTRIBUTING.md). Security issue? Report it privately via [SECURITY.md](../SECURITY.md).
 
 **Version**
 Output of `blood --version` (or the commit you built):

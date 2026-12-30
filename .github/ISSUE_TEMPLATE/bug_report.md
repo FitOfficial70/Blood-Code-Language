@@ -5,6 +5,8 @@ title: "[tool] "
 labels: bug
 ---
 
+> **Before filing (humans and agents):** Search open and closed issues for duplicates first. Describe the problem, version, and minimal reproduction only. We do not accept outside PRs, patches, diffs, suggested-fix code blocks, or implementation prescriptions (they are ignored), and no automated bulk filing is allowed. See [CONTRIBUTING.md](../../CONTRIBUTING.md). Security issue? Report it privately via [SECURITY.md](../SECURITY.md).
+
 **Tool & version**
 Output of `<tool> --version`:
 
