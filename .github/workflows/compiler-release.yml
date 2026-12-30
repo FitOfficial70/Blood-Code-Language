@@ -7,7 +7,10 @@ run-name: "${{ github.event_name == 'workflow_dispatch' && inputs.publish && for
 # windows.yml cold-bootstrap unless include_windows=false) compiler archives from this checkout,
 # then opens a 1-file PR updating .github/release/seed.json for /.github/ CODEOWNERS approval.
 #
-#   pull_request                 builds, gates and uploads Actions artifacts only (no publish)
+#   pull_request                 builds, gates and uploads Actions artifacts only (no publish);
+#                                releases/pending/**-only PRs run plan + notes-check only, and PRs
+#                                touching only non-Linux-compiler release paths skip ctgrind,
+#                                Wycheproof and Limbo (BINSEC/Rel stays governed by binsec_plan)
 #   workflow_dispatch            publish=false (default) builds and gates artifacts only;
 #                                publish=true with tag=v<BLOOD_VERSION> on dev/production publishes
 #                                the immutable GitHub release and optionally opens ci/seed-v<version>.
@@ -233,20 +236,24 @@ jobs:
           if [ ! -s "$changed" ]; then
             fail_closed "Empty PR diff"
           fi
-          # Skip the 4-OS builds on PRs only when every changed path is under releases/pending/.
+          # Fail-closed default: skip the 4-OS builds only when every changed path is under
+          # releases/pending/, and skip PR-only ctgrind/Wycheproof/Limbo only when every changed
+          # path is in the short list below (none of which enter the Linux blood binary or those
+          # three gates). Any other path, including new bootstrap members, keeps crypto_run=true.
+          # BINSEC/Rel stays governed solely by binsec_plan.
           notes_only=true
-          # Run the 14 crypto gates on PRs whenever codegen, std, crypto/TLS, bootstrap closure,
-          # Linux release-build scripts, crypto harnesses, or release workflow/scripts change.
-          crypto_re='^(compiler/|std/|pkg/(tls|crypto|verify|binfmt|core|diff|toml)/|package\.blood$|workspace\.blood$|tools/(bootstrap-members\.txt$|stage-bootstrap-ws\.sh$|build-linux-compiler-release|release-tarball-lib\.sh$|linux-glibc228-compat\.c$|prepare-almalinux8-sysroot\.sh$|ctgrind|wycheproof|tls-limbo|binsec)|\.github/workflows/compiler-release\.yml$|\.github/release/)'
           crypto_run=false
           while IFS= read -r -d '' f; do
             case "$f" in
               releases/pending/*) ;;
-              *) notes_only=false ;;
+              .github/workflows/windows.yml | tools/install/package-windows.ps1 | apps/bdev/release/*)
+                notes_only=false
+                ;;
+              *)
+                notes_only=false
+                crypto_run=true
+                ;;
             esac
-            if [[ "$f" =~ $crypto_re ]]; then
-              crypto_run=true
-            fi
           done < "$changed"
           emit_scope "$notes_only" "$crypto_run" "pull_request diff"
       - id: binsec_plan
@@ -738,33 +745,19 @@ jobs:
         uses: ./.github/actions/build-bdev
         with:
           token: ${{ github.token }}
-      - name: Check pending release notes and upgrade guide
+      - name: Validate pending release notes via stage-compiler-share.sh
         env:
           BDEV: ${{ steps.bdev.outputs.binary }}
-          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          die() { echo "::error::$*" >&2; exit 1; }
-          [ ! -L releases ] || die "refusing symlink: releases"
-          [ ! -L releases/pending ] || die "refusing symlink: releases/pending"
-          check_pending() {
-            local path=$1 max_bytes=$2 require_nonws=$3
-            if [ ! -e "$path" ] && [ ! -L "$path" ]; then
-              return 0
-            fi
-            [ -f "$path" ] && [ ! -L "$path" ] || die "not a regular file: $path"
-            [ -s "$path" ] || die "file is empty: $path"
-            if [ "$require_nonws" = 1 ]; then
-              LC_ALL=C grep -q -- '[^[:space:]]' "$path" || die "file is whitespace-only: $path"
-            fi
-            local raw_sz stripped_sz
-            raw_sz=$(wc -c < "$path")
-            stripped_sz=$(LC_ALL=C tr -d '\000' < "$path" | wc -c)
-            [ "$raw_sz" -eq "$stripped_sz" ] || die "file contains NUL bytes: $path"
-            "$BDEV" release-diff --check "$path" --max-bytes "$max_bytes"
-          }
-          check_pending "releases/pending/${TAG}.upgrade.md" 65536 0
-          check_pending "releases/pending/${TAG}.md" 0 1
+          rm -rf -- "$RUNNER_TEMP/notes-share" "$RUNNER_TEMP/notes-README.md"
+          sh tools/stage-compiler-share.sh --stage \
+            --root "$GITHUB_WORKSPACE" \
+            --version "$VERSION" \
+            --bdev "$BDEV" \
+            --share-out "$RUNNER_TEMP/notes-share" \
+            --readme-out "$RUNNER_TEMP/notes-README.md"
 
   build:
     name: Linux x86_64 compiler archive
@@ -1395,8 +1388,7 @@ jobs:
       !cancelled() &&
       needs.plan.result == 'success' &&
       needs.build.result == 'success' &&
-      needs.plan.outputs.binsec_run == 'true' &&
-      (github.event_name != 'pull_request' || needs.plan.outputs.crypto_run != 'false')
+      needs.plan.outputs.binsec_run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -1540,8 +1532,7 @@ jobs:
     if: >-
       !cancelled() &&
       needs.plan.result == 'success' &&
-      needs.build.result == 'success' &&
-      (github.event_name != 'pull_request' || needs.plan.outputs.crypto_run != 'false')
+      needs.build.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -2136,13 +2127,13 @@ jobs:
         (needs.plan.outputs.include_linux_arm64 == 'false' && needs.linux-arm64.result == 'skipped')
       ) &&
       needs.macos.result == 'success' &&
+      needs.crypto-binsec.result == 'success' &&
+      (
+        (needs.plan.outputs.binsec_run == 'true' && needs.crypto-binsec.outputs.mode == 'executed') ||
+        (needs.plan.outputs.binsec_run == 'false' && needs.crypto-binsec.outputs.mode == 'skipped')
+      ) &&
       (
         (
-          needs.crypto-binsec.result == 'success' &&
-          (
-            (needs.plan.outputs.binsec_run == 'true' && needs.crypto-binsec.outputs.mode == 'executed') ||
-            (needs.plan.outputs.binsec_run == 'false' && needs.crypto-binsec.outputs.mode == 'skipped')
-          ) &&
           needs.crypto-ctgrind.result == 'success' &&
           needs.crypto-wycheproof.result == 'success' &&
           needs.crypto-limbo.result == 'success'
@@ -2150,7 +2141,6 @@ jobs:
         (
           github.event_name == 'pull_request' &&
           needs.plan.outputs.crypto_run == 'false' &&
-          needs.crypto-binsec.result == 'skipped' &&
           needs.crypto-ctgrind.result == 'skipped' &&
           needs.crypto-wycheproof.result == 'skipped' &&
           needs.crypto-limbo.result == 'skipped'
