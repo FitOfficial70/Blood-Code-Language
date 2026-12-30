@@ -532,72 +532,238 @@ priv fn fts_parse_match(tok_cfg: FtsTokenizer, raw: [u8], mut retained: u64) -> 
     (phrases, force_empty || group is .EmptyOnly)
 }
 
+priv const FTS_HIT_BYTES: u64 = 48
+
 priv fn fts_cmp_hit(a: FtsTokenHit, b: FtsTokenHit) -> std.Ordering { a.rowid.cmp(b.rowid) }
 priv fn fts_cmp_u64(a: u64, b: u64) -> std.Ordering { a.cmp(b) }
 
+@derive(Copy)
+priv struct Bm25PrefixCount {
+    priv rowid: i64,
+    priv count: u64,
+    priv column: u32,
+}
+
+priv fn cmp_bm25_prefix_count(a: Bm25PrefixCount, b: Bm25PrefixCount) -> std.Ordering {
+    match a.rowid.cmp(b.rowid) {
+        .Equal => a.column.cmp(b.column),
+        ord => ord,
+    }
+}
+
+/// Stream-merge all live hits for one exact or prefix token across `segs` (ordered newest first),
+/// returning sorted, deduplicated hits and their retained byte charge.
 priv fn fts_lookup_token(
     mut p: Pager,
     sh: FtsShadows,
     segs: [FtsSeg],
-    key: [u8],
-    is_prefix: bool,
+    bound: TermBound,
     col_filter: Option<u32>,
-    want_pos: bool,
+    mode: FtsPhraseMode,
+    base_retained: u64,
     mut d: Decode,
-) -> Vec<FtsTokenHit> needs { std.sys.Fs } fails { Error } {
+) -> (Vec<FtsTokenHit>, u64) needs { std.sys.Fs } fails { Error } {
+    let want_pos = mode is .Positions
     let keep_pos = want_pos || col_filter is .Some
-    let raw: Vec<FtsRawPosting> = []
-    let retained: u64 = 0
-    let si: u64 = 0
-    while si < segs.len {
-        fts_scan_segment(mut p, sh, segs[si], si.to_u32(), key, is_prefix, keep_pos, mut retained, mut raw, mut d)?
-        si += 1
-    }
-    if raw.len() == 0 { return [] }
-    raw.sort_by(fts_cmp_raw)
+    let pos_mode = if keep_pos { PoslistMode.Keep } else { PoslistMode.Skip }
+    let collect = if want_pos { PoslistCollect.Positions } else { PoslistCollect.MatchOnly }
+    let merge = open_token_cursors(mut p, sh, segs, bound, pos_mode, base_retained, mut d)?
     let hits: Vec<FtsTokenHit> = []
-    let has_prev = false
-    let prev_term: Vec<u8> = []
-    let prev_rowid: i64 = 0
-    for r in move raw {
-        let same_key = has_prev && r.rowid == prev_rowid &&
-            (std.slice.cmp<u8>(r.term.view_of(), prev_term.view_of()) is .Equal)
-        if same_key { continue }
-        has_prev = true
-        prev_term = r.term
-        prev_rowid = r.rowid
+    let hits_bytes: u64 = 0
+    let unused_counts: Vec<Bm25ColumnCount> = []
+    loop {
+        let .Some(bi) = pick_next_cursor(merge.cursors.view_of()) else { break }
         // In FTS5 v4, bit 0 marks an override/delete of older segments; an entry
         // is live whenever its position list is non-empty (e.g. merged UPDATEs).
-        if !r.has_pos { continue }
-        let positions: Vec<u64> = []
-        if keep_pos {
-            let ok = fts_decode_poslist(r.poslist.view_of(), col_filter, want_pos, mut retained, mut positions)?
-            if !ok { continue }
+        if merge.cursors[bi].has_pos {
+            let win_rowid = merge.cursors[bi].rowid
+            let (_, used) = cursor_step_budget(merge.cursor_bytes, base_retained, merge.tomb_ret)?
+            charge(mut used, hits_bytes)?
+            let before = used
+            let positions: Vec<u64> = []
+            let ok = if keep_pos {
+                scan_poslist(merge.cursors[bi].poslist.view_of(), col_filter, collect, mut used, mut positions, mut unused_counts)?
+            } else {
+                true
+            }
+            if ok {
+                charge(mut used, FTS_HIT_BYTES)?
+                hits_bytes += used - before
+                hits.push(FtsTokenHit { rowid: win_rowid, positions: move positions })
+            }
         }
-        charge(mut retained, 48)?
-        if retained > MAX_RETAINED { fail Error.ResourceLimit }
-        hits.push(FtsTokenHit { rowid: r.rowid, positions })
+        let hold = base_retained
+        charge(mut hold, hits_bytes)?
+        advance_matching_cursors(mut p, sh, mut merge, bi, bound, pos_mode, .Next, hold, mut d)?
     }
-    if hits.len() <= 1 { return hits }
+    // Exact bounds already yield strictly ascending, distinct rowids with sorted positions.
+    if (bound is .Exact) || hits.len() <= 1 { return (hits, hits_bytes) }
+    merge.cursors = []
     hits.sort_by(fts_cmp_hit)
-    let merged: Vec<FtsTokenHit> = []
-    for h in move hits {
-        if merged.len() > 0 && merged[merged.len() - 1].rowid == h.rowid {
+    let w: u64 = 0
+    let dirty = false
+    for r in 1..hits.len() {
+        if hits[r].rowid == hits[w].rowid {
             if want_pos {
-                for ps in h.positions { merged[merged.len() - 1].positions.push(ps) }
+                let extra = std.mem.replace(mut hits[r].positions, [])
+                hits[w].positions.append_move(move extra)
+                dirty = true
             }
         } else {
-            merged.push(move h)
+            if dirty {
+                hits[w].positions.sort_unstable()
+                dirty = false
+            }
+            w += 1
+            if w != r {
+                hits[w] = std.mem.replace(mut hits[r], FtsTokenHit { rowid: 0, positions: [] })
+            }
         }
     }
-    if want_pos {
-        let mi: u64 = 0
-        while mi < merged.len() {
-            merged[mi].positions.sort_by(fts_cmp_u64)
-            mi += 1
+    if dirty { hits[w].positions.sort_unstable() }
+    hits.truncate(w + 1)
+    (hits, hits_bytes)
+}
+
+/// Collapse per-`(term, rowid, column)` prefix counts into one [[Bm25Phrase]] and rowid list.
+priv fn finish_prefix_bm25(
+    move raw_counts: Vec<Bm25PrefixCount>,
+    other_n: u64,
+    repeats: u64,
+    base_retained: u64,
+) -> (Vec<i64>, Bm25Phrase, u64) fails { Error } {
+    if raw_counts.len() == 0 {
+        return ([], Bm25Phrase { n_hit: 0, repeats, docs: [], counts: [] }, 0)
+    }
+    let live = base_retained
+    charge(mut live, 64)?
+    charge(mut live, checked_mul_retained(raw_counts.len(), 24)?)?
+    raw_counts.sort_by(cmp_bm25_prefix_count)
+    let next_ids: Vec<i64> = []
+    let docs: Vec<Bm25Document> = []
+    let counts: Vec<Bm25ColumnCount> = []
+    for rc in raw_counts {
+        if docs.len() == 0 || docs[docs.len() - 1].rowid != rc.rowid {
+            charge(mut live, 24 + 8 + 16)?
+            let start = counts.len()
+            counts.push(Bm25ColumnCount { count: rc.count, column: rc.column })
+            docs.push(Bm25Document { rowid: rc.rowid, start, end: start + 1 })
+            next_ids.push(rc.rowid)
+        } else if counts[counts.len() - 1].column == rc.column {
+            let last = counts.len() - 1
+            counts[last].count = checked_add_corrupt(counts[last].count, rc.count)?
+        } else {
+            charge(mut live, 16)?
+            counts.push(Bm25ColumnCount { count: rc.count, column: rc.column })
+            let last_doc = docs.len() - 1
+            docs[last_doc].end = counts.len()
         }
     }
-    merged
+    let n_hit = checked_add_corrupt(docs.len(), other_n)?
+    let packed_bytes = 64 + docs.len() * 24 + counts.len() * 16
+    (next_ids, Bm25Phrase { n_hit, repeats, docs: move docs, counts: move counts }, packed_bytes)
+}
+
+/// Stream-merge a single-token phrase for `bm25()`, counting per-column hits directly without
+/// materializing per-occurrence position vectors. When `prev_ids` is present, non-surviving
+/// matching rows still increment `n_hit` for IDF without retaining column counts.
+priv fn lookup_token_bm25(
+    mut p: Pager,
+    sh: FtsShadows,
+    segs: [FtsSeg],
+    bound: TermBound,
+    col_filter: Option<u32>,
+    prev_ids: Option<[i64]>,
+    ncols: u64,
+    repeats: u64,
+    base_retained: u64,
+    mut d: Decode,
+) -> (Vec<i64>, Bm25Phrase, u64) needs { std.sys.Fs } fails { Error } {
+    let is_exact = bound is .Exact
+    let merge = open_token_cursors(mut p, sh, segs, bound, .Keep, base_retained, mut d)?
+    let next_ids: Vec<i64> = []
+    let docs: Vec<Bm25Document> = []
+    let counts: Vec<Bm25ColumnCount> = []
+    let raw_counts: Vec<Bm25PrefixCount> = []
+    let other_ids: Vec<i64> = []
+    let scratch_counts: Vec<Bm25ColumnCount> = []
+    let unused_pos: Vec<u64> = []
+    let out_bytes: u64 = 0
+    let n_hit: u64 = 0
+    let ki: u64 = 0
+    loop {
+        let .Some(bi) = pick_next_cursor(merge.cursors.view_of()) else { break }
+        if merge.cursors[bi].has_pos {
+            let win_rowid = merge.cursors[bi].rowid
+            let keep = match prev_ids {
+                .None => true,
+                .Some(prev) => if is_exact {
+                    while ki < prev.len() && prev[ki] < win_rowid { ki += 1 }
+                    if ki == prev.len() && next_ids.len() == 0 { break }
+                    ki < prev.len() && prev[ki] == win_rowid
+                } else {
+                    (try prev.binary_search_by({ x => x.cmp(win_rowid) })) is .Ok
+                },
+            }
+            let (_, used) = cursor_step_budget(merge.cursor_bytes, base_retained, merge.tomb_ret)?
+            charge(mut used, out_bytes)?
+            let pl = merge.cursors[bi].poslist.view_of()
+            if !keep {
+                if scan_poslist(pl, col_filter, .MatchOnly, mut used, mut unused_pos, mut scratch_counts)? {
+                    if is_exact {
+                        n_hit += 1
+                    } else {
+                        charge(mut used, 8)?
+                        out_bytes += 8
+                        other_ids.push(win_rowid)
+                    }
+                }
+            } else if is_exact {
+                let start = counts.len()
+                let before = used
+                if scan_poslist(pl, col_filter, .ColumnCounts, mut used, mut unused_pos, mut counts)? {
+                    for ci in start..counts.len() {
+                        if counts[ci].column.to_u64() >= ncols { fail .Corrupt }
+                    }
+                    let hdr = if docs.len() == 0 { 64u64 } else { 0u64 }
+                    charge(mut used, hdr + 32)?
+                    out_bytes += used - before
+                    docs.push(Bm25Document { rowid: win_rowid, start, end: counts.len() })
+                    next_ids.push(win_rowid)
+                    n_hit += 1
+                }
+            } else {
+                scratch_counts.clear()
+                if scan_poslist(pl, col_filter, .ColumnCounts, mut used, mut unused_pos, mut scratch_counts)? {
+                    for cc in scratch_counts {
+                        if cc.column.to_u64() >= ncols { fail .Corrupt }
+                        charge(mut used, 24)?
+                        raw_counts.push(Bm25PrefixCount { rowid: win_rowid, count: cc.count, column: cc.column })
+                    }
+                    out_bytes += scratch_counts.len() * 24
+                }
+                if scratch_counts.cap() > 64 { scratch_counts = [] }
+            }
+        }
+        let hold = base_retained
+        charge(mut hold, out_bytes)?
+        advance_matching_cursors(mut p, sh, mut merge, bi, bound, .Keep, .Next, hold, mut d)?
+    }
+    if is_exact {
+        let packed_bytes = if docs.len() == 0 { 0u64 } else { 64 + docs.len() * 24 + counts.len() * 16 }
+        return (next_ids, Bm25Phrase { n_hit, repeats, docs: move docs, counts: move counts }, packed_bytes)
+    }
+    merge.cursors = []
+    scratch_counts = []
+    let other_n = if raw_counts.len() == 0 || other_ids.len() == 0 {
+        0u64
+    } else {
+        other_ids.sort_unstable()
+        other_ids.dedup()
+        other_ids.len()
+    }
+    other_ids = []
+    finish_prefix_bm25(move raw_counts, other_n, repeats, base_retained)?
 }
 
 priv fn fts_eval_phrase_hits(
@@ -607,16 +773,24 @@ priv fn fts_eval_phrase_hits(
     phrase: FtsPhrase,
     col_filter: Option<u32>,
     mode: FtsPhraseMode,
+    base_retained: u64,
     mut d: Decode,
-) -> Vec<FtsTokenHit> needs { std.sys.Fs } fails { Error } {
+) -> (Vec<FtsTokenHit>, u64) needs { std.sys.Fs } fails { Error } {
     let m = phrase.tokens.len()
-    if m == 0 { return [] }
-    let want_pos = m > 1 || mode is .Positions
-    let cur = fts_lookup_token(mut p, sh, segs, phrase.tokens[0].view_of(), m == 1 && phrase.prefix, col_filter, want_pos, mut d)?
+    if m == 0 { return ([], 0) }
+    let first_mode = if m > 1 { FtsPhraseMode.Positions } else { mode }
+    let first_key = phrase.tokens[0].view_of()
+    let first_bound = if m == 1 && phrase.prefix { TermBound.Prefix(first_key) } else { TermBound.Exact(first_key) }
+    let (cur, cur_bytes) = fts_lookup_token(mut p, sh, segs, first_bound, col_filter, first_mode, base_retained, mut d)?
     let ti: u64 = 1
     while ti < m && cur.len() > 0 {
-        let is_pref = ti + 1 == m && phrase.prefix
-        let nxt = fts_lookup_token(mut p, sh, segs, phrase.tokens[ti].view_of(), is_pref, col_filter, true, mut d)?
+        let key = phrase.tokens[ti].view_of()
+        let bound = if ti + 1 == m && phrase.prefix { TermBound.Prefix(key) } else { TermBound.Exact(key) }
+        let step_base = base_retained
+        charge(mut step_base, cur_bytes)?
+        let (nxt, nxt_bytes) = fts_lookup_token(mut p, sh, segs, bound, col_filter, .Positions, step_base, mut d)?
+        let join_live = step_base
+        charge(mut join_live, nxt_bytes)?
         let joined: Vec<FtsTokenHit> = []
         let keep_ret: u64 = 0
         let a: u64 = 0
@@ -633,12 +807,15 @@ priv fn fts_eval_phrase_hits(
                     if ps < 0xffff_ffffu64 {
                         let want = (col << 32u64) | (ps + 1u64)
                         if (try npos.binary_search_by({ x => x.cmp(want) })) is .Ok {
-                            charge(mut keep_ret, 8)?
+                            charge(mut join_live, 8)?
+                            keep_ret += 8
                             keep.push(want)
                         }
                     }
                 }
                 if keep.len() > 0 {
+                    charge(mut join_live, FTS_HIT_BYTES)?
+                    keep_ret += FTS_HIT_BYTES
                     joined.push(FtsTokenHit { rowid: cur[a].rowid, positions: move keep })
                 }
                 a += 1
@@ -646,9 +823,10 @@ priv fn fts_eval_phrase_hits(
             }
         }
         cur = move joined
+        cur_bytes = keep_ret
         ti += 1
     }
-    cur
+    (cur, cur_bytes)
 }
 
 priv fn fts_intersect_ids(a: [i64], b: [i64]) -> Vec<i64> {
@@ -703,6 +881,82 @@ priv fn step_bounded_cursor(
     charge(mut used, next_self)?
     tomb_ret = next_tomb
     cursor_bytes = other + next_self
+}
+
+priv struct FtsCursorMerge {
+    priv cursors: Vec<FtsSegCursor>,
+    /// Live cursor buffers plus `Vec<FtsSegCursor>` backing-capacity growth.
+    priv cursor_bytes: u64,
+    priv tomb_ret: u64,
+}
+
+/// Open live segment cursors for `bound` across `segs` (ordered newest first), skipping
+/// exhausted segments and charging cursor buffers plus backing-capacity growth.
+priv fn open_token_cursors(
+    mut p: Pager,
+    sh: FtsShadows,
+    segs: [FtsSeg],
+    bound: TermBound,
+    pos_mode: PoslistMode,
+    base_retained: u64,
+    mut d: Decode,
+) -> FtsCursorMerge needs { std.sys.Fs } fails { Error } {
+    let _ = cursor_step_budget(0, base_retained, 0)?
+    let tomb_ret = 0u64
+    let cursor_bytes = 0u64
+    let cursor_elem = std.mem.size_of<FtsSegCursor>()
+    let cursors: Vec<FtsSegCursor> = []
+    for si in 0..segs.len() {
+        let (base, budget) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
+        let sc = fts_sc_open(mut p, sh, segs[si], si.to_u32(), bound, pos_mode, mut budget, mut d)?
+        tomb_ret = budget - base
+        if !sc.done {
+            let sc_bytes = fts_sc_bytes(sc)
+            let cap0 = cursors.cap()
+            let .Some(grow) = vec_grow_delta_bytes(cursors.len(), cap0, 1, cursor_elem) else {
+                fail Error.ResourceLimit
+            }
+            let used = budget
+            charge(mut used, sc_bytes)?
+            charge(mut used, grow)?
+            cursors.push(move sc)
+            cursor_bytes += sc_bytes + vec_cap_delta(cap0, cursors.cap(), cursor_elem)
+        }
+    }
+    FtsCursorMerge { cursors: move cursors, cursor_bytes, tomb_ret }
+}
+
+/// Advance `bi` and every live sibling cursor at the same `(term, rowid)` (for `.Next`)
+/// or on the same `term` (for `.SkipTerm`), stepping `bi` last so `cur_term` is never cloned.
+priv fn advance_matching_cursors(
+    mut p: Pager,
+    sh: FtsShadows,
+    mut merge: FtsCursorMerge,
+    bi: u64,
+    bound: TermBound,
+    pos_mode: PoslistMode,
+    step: CursorStep,
+    hold: u64,
+    mut d: Decode,
+) needs { std.sys.Fs } fails { Error } {
+    let win_rowid = merge.cursors[bi].rowid
+    for oi in 0..merge.cursors.len() {
+        if oi != bi && !merge.cursors[oi].done {
+            let row_ok = (step is .SkipTerm) || merge.cursors[oi].rowid == win_rowid
+            let same = row_ok && ((bound is .Exact) ||
+                (std.slice.cmp<u8>(merge.cursors[oi].cur_term.view_of(), merge.cursors[bi].cur_term.view_of()) is .Equal))
+            if same {
+                step_bounded_cursor(
+                    mut p, sh, mut merge.cursors[oi], bound, pos_mode, step,
+                    hold, mut merge.cursor_bytes, mut merge.tomb_ret, mut d,
+                )?
+            }
+        }
+    }
+    step_bounded_cursor(
+        mut p, sh, mut merge.cursors[bi], bound, pos_mode, step,
+        hold, mut merge.cursor_bytes, mut merge.tomb_ret, mut d,
+    )?
 }
 
 /// Merge `pending` into the sorted, distinct `best` vector, keeping at most
@@ -771,81 +1025,34 @@ priv fn lookup_token_bounded(
     } else {
         (std.i64.MIN, std.i64.MAX)
     }
-    let _ = cursor_step_budget(0, base_retained, 0)?
     let pos_mode = if col_filter is .Some { PoslistMode.Keep } else { PoslistMode.Skip }
-    let tomb_ret = 0u64
-    // Live cursor buffers plus Vec<FtsSegCursor> backing-capacity growth.
-    let cursor_bytes = 0u64
-    let cursor_elem = std.mem.size_of<FtsSegCursor>()
-    let cursors: Vec<FtsSegCursor> = []
-    let si = 0u64
-    while si < segs.len() {
-        let (base, budget) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
-        let sc = fts_sc_open(mut p, sh, segs[si], si.to_u32(), bound, pos_mode, mut budget, mut d)?
-        tomb_ret = budget - base
-        if !sc.done {
-            let sc_bytes = fts_sc_bytes(sc)
-            let cap0 = cursors.cap()
-            let .Some(grow) = vec_grow_delta_bytes(cursors.len(), cap0, 1, cursor_elem) else {
-                fail Error.ResourceLimit
-            }
-            let used = budget
-            charge(mut used, sc_bytes)?
-            charge(mut used, grow)?
-            cursors.push(move sc)
-            cursor_bytes += sc_bytes + vec_cap_delta(cap0, cursors.cap(), cursor_elem)
-        }
-        si += 1
-    }
+    let merge = open_token_cursors(mut p, sh, segs, bound, pos_mode, base_retained, mut d)?
     let best: Vec<i64> = []
     let pending: Vec<i64> = []
     let unused_pos: Vec<u64> = []
+    let unused_counts: Vec<Bm25ColumnCount> = []
     loop {
-        let pick: Option<u64> = .None
-        let ci = 0u64
-        while ci < cursors.len() {
-            if !cursors[ci].done {
-                match pick {
-                    .None => pick = .Some(ci),
-                    .Some(bi) => if fts_sc_better(cursors[ci], cursors[bi]) { pick = .Some(ci) },
-                }
-            }
-            ci += 1
-        }
-        let .Some(bi) = pick else { break }
-        let win_rowid = cursors[bi].rowid
+        let .Some(bi) = pick_next_cursor(merge.cursors.view_of()) else { break }
+        let win_rowid = merge.cursors[bi].rowid
         let ids_bytes = (best.len() + pending.len()) * 8u64
         let past_cap = best.len() == cap && win_rowid >= best[cap - 1]
         if past_cap || win_rowid > hi {
             if bound is .Exact { break }
-            let skip_term = cursors[bi].cur_term.clone()
-            let hold = 0u64
-            charge(mut hold, base_retained)?
+            let hold = base_retained
             charge(mut hold, ids_bytes)?
-            charge(mut hold, skip_term.len())?
-            let oi = 0u64
-            while oi < cursors.len() {
-                if !cursors[oi].done &&
-                    (std.slice.cmp<u8>(cursors[oi].cur_term.view_of(), skip_term.view_of()) is .Equal) {
-                    step_bounded_cursor(
-                        mut p, sh, mut cursors[oi], bound, pos_mode, .SkipTerm,
-                        hold, mut cursor_bytes, mut tomb_ret, mut d,
-                    )?
-                }
-                oi += 1
-            }
+            advance_matching_cursors(mut p, sh, mut merge, bi, bound, pos_mode, .SkipTerm, hold, mut d)?
             continue
         }
-        let live = cursors[bi].has_pos && win_rowid >= lo
+        let live = merge.cursors[bi].has_pos && win_rowid >= lo
         if live && (col_filter is .Some) {
             let pos_ret = 0u64
-            live = fts_decode_poslist(cursors[bi].poslist.view_of(), col_filter, false, mut pos_ret, mut unused_pos)?
+            live = scan_poslist(merge.cursors[bi].poslist.view_of(), col_filter, .MatchOnly, mut pos_ret, mut unused_pos, mut unused_counts)?
         }
         if live && preds.len() > 0 {
             live = fts_rowid_matches_preds(win_rowid, preds)
         }
         if live {
-            let (_, used) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
+            let (_, used) = cursor_step_budget(merge.cursor_bytes, base_retained, merge.tomb_ret)?
             charge(mut used, ids_bytes)?
             charge(mut used, 8u64)?
             if bound is .Exact {
@@ -858,29 +1065,12 @@ priv fn lookup_token_bounded(
                 }
             }
         }
-        let win_term = cursors[bi].cur_term.clone()
-        let hold = 0u64
-        charge(mut hold, base_retained)?
+        let hold = base_retained
         charge(mut hold, (best.len() + pending.len()) * 8u64)?
-        charge(mut hold, win_term.len())?
-        step_bounded_cursor(
-            mut p, sh, mut cursors[bi], bound, pos_mode, .Next,
-            hold, mut cursor_bytes, mut tomb_ret, mut d,
-        )?
-        let oi = 0u64
-        while oi < cursors.len() {
-            if oi != bi && !cursors[oi].done && cursors[oi].rowid == win_rowid &&
-                (std.slice.cmp<u8>(cursors[oi].cur_term.view_of(), win_term.view_of()) is .Equal) {
-                step_bounded_cursor(
-                    mut p, sh, mut cursors[oi], bound, pos_mode, .Next,
-                    hold, mut cursor_bytes, mut tomb_ret, mut d,
-                )?
-            }
-            oi += 1
-        }
+        advance_matching_cursors(mut p, sh, mut merge, bi, bound, pos_mode, .Next, hold, mut d)?
     }
     if pending.len() > 0 {
-        let (_, end_used) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
+        let (_, end_used) = cursor_step_budget(merge.cursor_bytes, base_retained, merge.tomb_ret)?
         charge(mut end_used, (best.len() + pending.len()) * 8u64)?
         merge_pending_ids(mut best, mut pending, cap, end_used)?
     }
@@ -965,20 +1155,41 @@ priv fn fts_eval_constraints(
     for con in constraints {
         let .Some(slot) = parsed_map[con.query_idx] else { fail .Corrupt }
         for phrase in parsed_pool[slot].0 {
-            let hits = fts_eval_phrase_hits(mut p, sh, segs.view_of(), phrase, con.col_filter, mode, mut d)?
-            if hits.len() == 0 { return fts_empty_match() }
-            if mode is .Positions {
-                let step_live = retained
-                charge(mut step_live, checked_mul_retained(hits.len(), 8)?)?
-                if acc is .Some(prev) {
-                    charge(mut step_live, checked_mul_retained(std.num.min(prev.len(), hits.len()), 8)?)?
+            let direct_bm: Option<(Bm25Phrase, u64)> = .None
+            let hits: Vec<FtsTokenHit> = []
+            let next_ids: Vec<i64> = if mode is .Positions && phrase.tokens.len() == 1 {
+                let key = phrase.tokens[0].view_of()
+                let bound = if phrase.prefix { TermBound.Prefix(key) } else { TermBound.Exact(key) }
+                let (ids, packed, packed_bytes) = match acc {
+                    .Some(prev) => lookup_token_bm25(
+                        mut p, sh, segs.view_of(), bound, con.col_filter,
+                        .Some(prev.view_of()), ncols, con.repeats, retained, mut d,
+                    )?,
+                    .None => lookup_token_bm25(
+                        mut p, sh, segs.view_of(), bound, con.col_filter,
+                        .None, ncols, con.repeats, retained, mut d,
+                    )?,
                 }
-            }
-            let ids: Vec<i64> = Vec.with_capacity(hits.len())
-            for h in hits { ids.push(h.rowid) }
-            let next_ids = match move acc {
-                .None => move ids,
-                .Some(prev) => fts_intersect_ids(prev.view_of(), ids.view_of()),
+                direct_bm = .Some((move packed, packed_bytes))
+                move ids
+            } else {
+                let (ph_hits, hits_bytes) = fts_eval_phrase_hits(mut p, sh, segs.view_of(), phrase, con.col_filter, mode, retained, mut d)?
+                if ph_hits.len() == 0 { return fts_empty_match() }
+                if mode is .Positions {
+                    let step_live = retained
+                    charge(mut step_live, hits_bytes)?
+                    charge(mut step_live, checked_mul_retained(ph_hits.len(), 8)?)?
+                    if acc is .Some(prev) {
+                        charge(mut step_live, checked_mul_retained(std.num.min(prev.len(), ph_hits.len()), 8)?)?
+                    }
+                }
+                let ids: Vec<i64> = Vec.with_capacity(ph_hits.len())
+                for h in ph_hits { ids.push(h.rowid) }
+                hits = move ph_hits
+                match move acc {
+                    .None => move ids,
+                    .Some(prev) => fts_intersect_ids(prev.view_of(), ids.view_of()),
+                }
             }
             if next_ids.len() == 0 { return fts_empty_match() }
             if mode is .Positions {
@@ -987,8 +1198,16 @@ priv fn fts_eval_constraints(
                 charge(mut retained, next_bytes)?
                 acc_bytes = next_bytes
                 let before_bm = retained
-                charge(mut retained, 64)?
-                let packed = compact_phrase_hits(hits.view_of(), next_ids.view_of(), ncols, con.repeats, mut retained)?
+                let packed = match move direct_bm {
+                    .Some((bm, bm_bytes)) => {
+                        charge(mut retained, bm_bytes)?
+                        move bm
+                    }
+                    .None => {
+                        charge(mut retained, 64)?
+                        compact_phrase_hits(hits.view_of(), next_ids.view_of(), ncols, con.repeats, mut retained)?
+                    }
+                }
                 bm25_retained += retained - before_bm
                 scored.push(move packed)
             }

@@ -154,7 +154,7 @@ priv fn fts_read_struct(mut p: Pager, sh: FtsShadows, mut d: Decode) -> FtsStruc
                 if at >= b.len { fail Error.Corrupt }
                 let (ne, b8) = varint(b, at)?
                 at = b8
-                if o1 > o2 || npt > 0x7fff_ffffu64 { fail Error.Corrupt }
+                if o1 > o2 || npt > FTS_TOMB_MAX_READ_PAGES { fail Error.Corrupt }
                 if o2 > max_origin { max_origin = o2 }
                 origin1 = o1
                 origin2 = o2
@@ -371,55 +371,30 @@ priv fn fts_decode_term_hdr(page: FtsLeafPage, ti: u64, mut cur_term: Vec<u8>) -
     (at + n_suf, next_off)
 }
 
-priv fn fts_scan_segment(
-    mut p: Pager,
-    sh: FtsShadows,
-    seg: FtsSeg,
-    seg_rank: u32,
-    key: [u8],
-    is_prefix: bool,
-    keep_pos: bool,
+@derive(Copy)
+priv enum PoslistCollect { MatchOnly, Positions, ColumnCounts }
+
+/// Validate an encoded FTS5 position list and optionally append packed `(col << 32) | pos` entries
+/// or per-column occurrence counts for occurrences matching `col_filter`.
+/// Counts start a fresh run at `out_counts.len()` so prior documents in `out_counts` stay distinct.
+priv fn scan_poslist(
+    poslist: [u8],
+    col_filter: Option<u32>,
+    mode: PoslistCollect,
     mut retained: u64,
-    mut out: Vec<FtsRawPosting>,
-    mut d: Decode,
-) needs { std.sys.Fs } fails { Error } {
-    if seg.pgno_first == 0 || seg.pgno_first > seg.pgno_last { return }
-    let bound = if is_prefix { TermBound.Prefix(key) } else { TermBound.Exact(key) }
-    let pos_mode = if keep_pos { PoslistMode.Keep } else { PoslistMode.Skip }
-    let sc = fts_sc_open(mut p, sh, seg, seg_rank, bound, pos_mode, mut retained, mut d)?
-    defer { close_segment_cursor(mut sc, mut retained) }
-    while !sc.done {
-        let poslist = std.mem.replace(mut sc.poslist, [])
-        charge(mut retained, 64u64.saturating_add(sc.cur_term.len()))?
-        charge(mut retained, poslist.len())?
-        out.push(FtsRawPosting {
-            term: sc.cur_term.clone(), rowid: sc.rowid, seg_rank,
-            delete: sc.delete, has_pos: sc.has_pos, poslist,
-        })
-        fts_sc_next(mut p, sh, mut sc, bound, pos_mode, mut retained, mut d)?
-    }
-}
-
-priv fn fts_cmp_raw(a: FtsRawPosting, b: FtsRawPosting) -> std.Ordering {
-    match std.slice.cmp<u8>(a.term.view_of(), b.term.view_of()) {
-        .Equal => match a.rowid.cmp(b.rowid) {
-            .Equal => a.seg_rank.cmp(b.seg_rank),
-            ord => ord,
-        },
-        ord => ord,
-    }
-}
-
-priv fn fts_decode_poslist(poslist: [u8], col_filter: Option<u32>, collect: bool, mut retained: u64, mut out: Vec<u64>) -> bool fails { Error } {
+    mut out_pos: Vec<u64>,
+    mut out_counts: Vec<Bm25ColumnCount>,
+) -> bool fails { Error } {
     let col: u32 = 0
     let pos: u32 = 0
     let at: u64 = 0
     let matched = false
-    while at < poslist.len {
+    let count_start = out_counts.len()
+    while at < poslist.len() {
         let (v, next) = varint(poslist, at)?
         at = next
         if v == 1u64 {
-            if at >= poslist.len { fail Error.Corrupt }
+            if at >= poslist.len() { fail Error.Corrupt }
             let (c, next2) = varint(poslist, at)?
             at = next2
             if c <= col.to_u64() || c > 0xffff_ffffu64 { fail Error.Corrupt }
@@ -432,10 +407,21 @@ priv fn fts_decode_poslist(poslist: [u8], col_filter: Option<u32>, collect: bool
             let ok = match col_filter { .None => true, .Some(want) => col == want }
             if ok {
                 matched = true
-                if collect {
-                    charge(mut retained, 8)?
-                    if retained > MAX_RETAINED { fail Error.ResourceLimit }
-                    out.push((col.to_u64() << 32u64) | pos.to_u64())
+                match mode {
+                    .MatchOnly => (),
+                    .Positions => {
+                        charge(mut retained, 8)?
+                        out_pos.push((col.to_u64() << 32u64) | pos.to_u64())
+                    }
+                    .ColumnCounts => {
+                        let n = out_counts.len()
+                        if n > count_start && out_counts[n - 1].column == col {
+                            out_counts[n - 1].count += 1
+                        } else {
+                            charge(mut retained, 16)?
+                            out_counts.push(Bm25ColumnCount { count: 1, column: col })
+                        }
+                    }
                 }
             }
         } else {
@@ -443,6 +429,12 @@ priv fn fts_decode_poslist(poslist: [u8], col_filter: Option<u32>, collect: bool
         }
     }
     matched
+}
+
+priv fn fts_decode_poslist(poslist: [u8], col_filter: Option<u32>, collect: bool, mut retained: u64, mut out: Vec<u64>) -> bool fails { Error } {
+    let unused_counts: Vec<Bm25ColumnCount> = []
+    let mode = if collect { PoslistCollect.Positions } else { PoslistCollect.MatchOnly }
+    scan_poslist(poslist, col_filter, mode, mut retained, mut out, mut unused_counts)?
 }
 
 // ---- Segment writer & compaction ----------------------------------------------
@@ -883,6 +875,20 @@ priv fn fts_sc_better(a: FtsSegCursor, b: FtsSegCursor) -> bool {
     }
 }
 
+/// Index of the smallest live cursor ordered by `(cur_term, rowid, rank)`.
+priv fn pick_next_cursor(cursors: [FtsSegCursor]) -> Option<u64> {
+    let pick: Option<u64> = .None
+    for ci in 0..cursors.len() {
+        if !cursors[ci].done {
+            match pick {
+                .None => pick = .Some(ci),
+                .Some(bi) => if fts_sc_better(cursors[ci], cursors[bi]) { pick = .Some(ci) },
+            }
+        }
+    }
+    pick
+}
+
 priv fn fts_stream_merge(
     mut p: Pager,
     sh: FtsShadows,
@@ -918,18 +924,7 @@ priv fn fts_stream_merge(
     let out_term: Vec<u8> = []
     let out_prev_rowid: i64 = 0
     loop {
-        let best: Option<u64> = .None
-        let ci: u64 = 0
-        while ci < cursors.len() {
-            if !cursors[ci].done {
-                match best {
-                    .None => best = .Some(ci),
-                    .Some(bi) => if fts_sc_better(cursors[ci], cursors[bi]) { best = .Some(ci) },
-                }
-            }
-            ci += 1
-        }
-        let .Some(bi) = best else { break }
+        let .Some(bi) = pick_next_cursor(cursors.view_of()) else { break }
         let win_term = cursors[bi].cur_term.clone()
         let win_rowid = cursors[bi].rowid
         let win_has_pos = cursors[bi].has_pos
