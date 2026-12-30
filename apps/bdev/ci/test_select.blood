@@ -23,6 +23,15 @@ priv const CI_SELECT_SCOPED_ROOTS: [str; 6] = [
 priv const CI_SELECT_SCOPED_FILES: [str; 1] = [
     "pkg/pty/cli_bash_complete_tests.blood",
 ]
+/// `pkg/*` dependencies of `compiler/package.blood` outside `CI_SELECT_SCOPED_ROOTS` (matching
+/// `tools/bootstrap-members.txt`; `pkg/verify` is already scoped). Queried for reverse-dependency
+/// `compiler/` tests on non-test edits so `pkg-tests` can exclude `compiler/` picks without
+/// dropping coverage.
+priv const CI_SELECT_QUERY_ONLY_ROOTS: [str; 3] = [
+    "pkg/binfmt",
+    "pkg/core",
+    "pkg/diff",
+]
 
 /// Monotonic ceilings on non-covered test files not reached on Linux by the production-target
 /// selection path (reverse-dependency reachability, sibling suites, security prefixes, or
@@ -90,8 +99,9 @@ priv struct CiCoverageReport {
 /// changed `package.blood` manifest.
 @derive(std.Eq, std.Show)
 priv struct CiSelectTargets {
-    /// Directly edited surviving non-test `.blood` source files (depth 0 and module-sibling depth 1
-    /// stay exempt from `--max-files`; remaining depth-1 choices are budgeted by locality).
+    /// Directly edited surviving `.blood` files queried for reverse dependencies: non-test sources
+    /// under query roots plus in-scope test files (so downstream callers of edited test helpers are
+    /// selected without passing `--all-reaching` at execution time).
     direct: Vec<str>,
     /// Surviving non-test `.blood` source files expanded from changed `package.blood` manifests
     /// (excluding any already in `direct`); all depths are budgeted under `--max-files`.
@@ -115,9 +125,18 @@ priv fn ci_select_in_scope(path: str) -> bool {
     false
 }
 
-/// Whether `path` lies inside one of `CI_SELECT_SCOPED_ROOTS` or `pkg/core/`.
+/// Whether `path` lies inside one of `CI_SELECT_QUERY_ONLY_ROOTS`.
+priv fn ci_select_is_query_only_root(path: str) -> bool {
+    for root in CI_SELECT_QUERY_ONLY_ROOTS {
+        if path.starts_with("${root}/") { return true }
+    }
+    false
+}
+
+/// Whether `path` lies inside `CI_SELECT_SCOPED_ROOTS`, `CI_SELECT_SCOPED_FILES`, or
+/// `CI_SELECT_QUERY_ONLY_ROOTS`.
 priv fn ci_select_is_query_root(path: str) -> bool {
-    ci_select_in_scope(path) || path.starts_with("pkg/core/")
+    ci_select_in_scope(path) || ci_select_is_query_only_root(path)
 }
 
 /// Matches canonical `manifest_data_file` (`compiler/drive_core/workspace/manifest.blood`):
@@ -204,7 +223,9 @@ priv fn ci_select_owning_pkg_root(path: str, pkg_roots: std.BTreeSet<str>) -> st
 }
 
 /// Collects reverse-dependency query targets for `blood --read-only-store --json test --list
-/// --all-reaching`: surviving non-test `.blood` source files under scoped roots or `pkg/core/`.
+/// --all-reaching`: surviving non-test `.blood` source files under query roots plus surviving
+/// directly edited in-scope test files (so callers of shared helpers inside `*_tests.blood` are
+/// expanded during selection; query-only `pkg/*` test files stay in leaf test batches).
 /// Refuses U+1FA78 source-alias paths before extension filtering. Changed `package.blood`
 /// manifests expand into `manifest_expanded` (the package's own surviving non-test `.blood` source
 /// files, stopping at nested child `package.blood` boundaries and excluding files already in
@@ -238,7 +259,7 @@ priv fn ci_select_reaching_targets(
             }
             continue
         }
-        if ci_select_is_test_file(e.path) { continue }
+        if ci_select_is_test_file(e.path) && !ci_select_in_scope(e.path) { continue }
         if seen.insert(e.path.clone()) {
             direct.push(e.path.clone())
         }
@@ -508,8 +529,8 @@ priv fn ci_select_plan(
         }
         if !e.path.ends_with(".blood") { continue }
         let in_scope: bool = ci_select_in_scope(e.path)
-        let in_core: bool = e.path.starts_with("pkg/core/")
-        if !in_scope && !in_core { continue }
+        let in_query_only: bool = ci_select_is_query_only_root(e.path)
+        if !in_scope && !in_query_only { continue }
         if !ci_pkg_path_safe(e.path) {
             return .Err("refusing a .blood path with unsupported characters: ${e.path}")
         }
@@ -532,7 +553,7 @@ priv fn ci_select_plan(
                 direct_sources.push(e.path.clone())
             }
         }
-        if !is_test && (e.path.starts_with("compiler/") || e.path.starts_with("std/") || in_core) {
+        if !is_test && (e.path.starts_with("compiler/") || e.path.starts_with("std/") || e.path.starts_with("pkg/core/")) {
             want_hot_sizes = true
         }
         if ci_select_security_prefix(e.path, is_test, own_full_covered) is .Some(pfx) {
@@ -807,7 +828,7 @@ priv fn ci_select_list_head_files(root: str, head_oid: str, git_env: [str]) -> R
     let specs: Vec<str> = []
     for r in CI_SELECT_SCOPED_ROOTS { specs.push(r.clone()) }
     for f in CI_SELECT_SCOPED_FILES { specs.push(f.clone()) }
-    specs.push("pkg/core")
+    for r in CI_SELECT_QUERY_ONLY_ROOTS { specs.push(r.clone()) }
     match ci_select_ls_tree(root, head_oid, specs.view_of(), git_env) {
         .Ok(names) => .Ok(ci_pkg_str_set(names.view_of())),
         .Err(e) => .Err(e),
@@ -877,7 +898,7 @@ priv fn ci_select_check_undeclared_host_callers(
     .Ok(())
 }
 
-/// Returns whether `dir` stays within `CI_SELECT_SCOPED_ROOTS` (or `pkg/core`) and is not above
+/// Returns whether `dir` stays within `CI_SELECT_SCOPED_ROOTS` or `CI_SELECT_QUERY_ONLY_ROOTS` and is not above
 /// `pkg_root` (when `pkg_root` is non-empty).
 priv fn ci_select_dir_within_bounds(dir: str, pkg_root: str) -> bool {
     if dir.len() == 0u64 || !ci_select_is_query_root("${dir}/x") { return false }
@@ -962,6 +983,10 @@ priv fn ci_select_query_reaching(
         if ut.ends_with("/") || !req_files.contains(ut) {
             return .Err("blood --json test --list returned unexpected unknown target '${ut}'")
         }
+        // An edited test file with zero loaded declarations on this host (e.g. an OS-gated suite
+        // or single-file scoped entry like pkg/pty/cli_bash_complete_tests.blood) has no helper
+        // callers to widen into, and stays selected directly via `direct_tests`.
+        if ci_select_is_test_file(ut) { continue }
         let pkg_root: str = ci_select_owning_pkg_root(ut, pkg_roots)
         let start_dir: str = ci_select_parent_dir(ut)
         if !ci_select_dir_within_bounds(start_dir, pkg_root) {
