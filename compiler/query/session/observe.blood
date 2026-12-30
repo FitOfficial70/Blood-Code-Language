@@ -687,7 +687,7 @@ priv fn RefusalSpec.all_bake(spec: RefusalSpec, xs: [u32]) -> bool {
     true
 }
 
-/// True when a blocked `record_need` barrier may expand; fails closed if non-member or unbound.
+/// True when a blocked barrier may expand; fails closed on non-member or unbound `.Access`.
 priv fn refusal_dynamic_blocked(
     mut cs: QuerySession, p: blood_core.Product,
 ) -> bool needs { std.sys.Fs } {

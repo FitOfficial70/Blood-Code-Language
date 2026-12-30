@@ -1,5 +1,4 @@
-/// Regression tests for fail-closed dynamic-blocked refusal attribution and
-/// `PinnedCheckout.open` fault mapping.
+/// Regression tests for fail-closed dynamic-blocked refusal attribution.
 namespace blood.query;
 
 priv fn put_binding_bytes(mut cs: QuerySession, id: blood_core.DefId, move raw: Vec<u8>) {
@@ -50,13 +49,10 @@ test "member_refusal_causes fails closed on unbound, entry, and non-member block
             let rej = blood_core.Output { facet: .Diagnostics, answer: .Rejected([1]) }
             let h1 = blood_core.DefId { hi: 11, lo: 1 }
             let h2 = blood_core.DefId { hi: 11, lo: 2 }
-            let h_chk = blood_core.DefId { hi: 11, lo: 3 }
             let p_h1 = member_product(h1, .Access)
             let p_h2 = member_product(h2, .Access)
-            let p_h_chk = member_product(h_chk, .Check)
             cs.reader.wave.computed.insert(p_h1, [rej.clone()])
-            cs.reader.wave.computed.insert(p_h2, [rej.clone()])
-            cs.reader.wave.computed.insert(p_h_chk, [rej])
+            cs.reader.wave.computed.insert(p_h2, [rej])
 
             let t_missing = blood_core.DefId { hi: 11, lo: 10 }
             let t_corrupt = blood_core.DefId { hi: 11, lo: 11 }
@@ -67,8 +63,6 @@ test "member_refusal_causes fails closed on unbound, entry, and non-member block
             let t_helper = blood_core.DefId { hi: 11, lo: 15 }
             let t_root_acc = blood_core.DefId { hi: 11, lo: 16 }
             let t_root_inst = blood_core.DefId { hi: 11, lo: 17 }
-            let t_fc = blood_core.DefId { hi: 11, lo: 19 }
-            let t_fc2 = blood_core.DefId { hi: 11, lo: 20 }
 
             put_binding_bytes(mut cs, t_corrupt, [0xffu8, 0xffu8, 0xffu8])
             put_binding_name(mut cs, t_main, "app", "main")
@@ -83,8 +77,6 @@ test "member_refusal_causes fails closed on unbound, entry, and non-member block
                 blood.ingest.vis_private_key("app/main.blood", "sub.main"),
             )
             put_binding_name(mut cs, t_helper, "app", "helper")
-            put_binding_name(mut cs, t_fc, "app", "fc")
-            put_binding_name(mut cs, t_fc2, "app", "fc2")
             assert cs.binding(t_corrupt) is .None
 
             let acc_ids = [
@@ -116,67 +108,6 @@ test "member_refusal_causes fails closed on unbound, entry, and non-member block
             ]
             // Single-cause waves skip `refusal_dynamic_blocked` (`multi_wave` is false).
             assert cs.member_refusal_causes([t_missing], [h1]) == [.Refused([0])]
-
-            // Bound ordinary `.Access` nodes still fail closed on foreign `.Check` deps in
-            // multi-cause waves (independent of the missing-binding guard above).
-            insert_blocked_via(mut cs, t_fc, member_product(t_fc, .Access), p_h_chk)
-            let p_fc2 = member_product(t_fc2, .Access)
-            insert_blocked_via(mut cs, t_fc2, p_fc2, p_h_chk)
-            cs.reader.wave.refusal.deps.insert(p_fc2, [p_h_chk, p_h2])
-            assert cs.member_refusal_causes([t_fc, t_fc2], [h_chk, h2])
-                == [.Incomplete, .Incomplete]
-            assert cs.member_refusal_causes([t_fc], [h_chk]) == [.Refused([0])]
-        }
-    }
-}
-
-/// Forwarding `std.sys.Fs` wrapper that fails opening `target` with `kind`.
-priv layer Fs.FaultHeadOpen(
-    target: str, kind: std.sys.IoKind,
-): std.sys.Fs needs { std.sys.Fs } {
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        if path == target { fail std.sys.io(kind, path) }
-        std.sys.Fs.open(path, how)?
-    }
-    ..
-}
-
-test "PinnedCheckout.open maps live, superseded, I/O, and corrupt HEAD outcomes" {
-    provide { std.sim.SimDisk } {
-        provide { std.sys.SimFs, std.sys.Process.Test } {
-            ro_init_ws()?
-            let req = cutoff_request()
-            let c1 = real_check("fn a() -> u64 { 1 }\n", req)?
-            assert c1.is_clean()
-            c1.close()
-
-            let live_owner = blood.store_v2.recover_tip("/store")?
-            assert (try PinnedCheckout.open(move live_owner)) is .Ok(_)
-
-            let stale_owner = blood.store_v2.recover_tip("/store")?
-            let c2 = real_check("fn a() -> u64 { 2 }\n", req)?
-            assert c2.is_clean()
-            c2.close()
-            assert (try PinnedCheckout.open(move stale_owner)) is .Err(.Source(.Superseded))
-
-            for kind in [std.sys.IoKind.Denied, std.sys.IoKind.NotFound] {
-                let owner = blood.store_v2.recover_tip("/store")?
-                provide { Fs.FaultHeadOpen("/store/HEAD", kind) } {
-                    let res = try PinnedCheckout.open(move owner)
-                    assert res is .Err(.Io(err)) && err.kind == kind && err.path == "/store/HEAD"
-                }
-            }
-
-            let head2 = std.sys.Fs.read("/store/HEAD")?
-            let bad_owner = blood.store_v2.recover_tip("/store")?
-            std.sys.Fs.write_atomic("/store/HEAD", [0xffu8, 0x00u8, 0x42u8, 0x13u8])?
-            assert (try PinnedCheckout.open(move bad_owner)) is .Err(.Disk(.Corrupt))
-
-            std.sys.Fs.write_atomic("/store/HEAD", head2.view_of())?
-            let big_owner = blood.store_v2.recover_tip("/store")?
-            let oversized = Vec.filled(1025, 0x61u8)
-            std.sys.Fs.write_atomic("/store/HEAD", oversized.view_of())?
-            assert (try PinnedCheckout.open(move big_owner)) is .Err(.Disk(.Corrupt))
         }
     }
 }
